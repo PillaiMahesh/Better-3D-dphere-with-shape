@@ -1,0 +1,4082 @@
+#Try No.2: Better shape with gaussian blur (Optional)
+
+import os
+import json
+import glob
+import zipfile
+import random
+
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from tensorflow.keras import layers, models, callbacks, regularizers
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib.patches import Circle
+from scipy.ndimage import gaussian_filter
+import joblib
+
+try:
+    from keras.saving import register_keras_serializable
+except Exception:
+    from tensorflow.keras.utils import register_keras_serializable
+
+try:
+    from IPython.display import display, Image as IPImage
+    IPYTHON_DISPLAY_OK = True
+except Exception:
+    IPYTHON_DISPLAY_OK = False
+
+
+# =========================================================
+# KAGGLE PATH SETUP ROOTS
+# =========================================================
+KAGGLE_INPUT_ROOT = "/kaggle/input"
+KAGGLE_WORKING_ROOT = "/kaggle/working"
+
+# =========================================================
+# USER SETTINGS - EDIT ONLY THIS SECTION FIRST
+# =========================================================
+# IMPORTANT:
+# This version trains on the complete physical 3D sphere defined by each
+# sphere centre and sphere_diameter. This version intentionally uses a
+# milder TARGET_SPHERE_SIGMA = 1.0 so small/irregular geometric detail is not
+# washed out as strongly as with sigma=2. The model must be retrained before
+# TEST mode can be used.
+MODE = "test"   # IMPORTANT: retrain this event-statistics + CDF/extent model first. After training, change to "test".
+
+# Kaggle roots. Do not change these unless you run locally.
+TRAIN_CSV_PATH = "/kaggle/input/datasets/anujkumarchaurasia/spheresimulation/sphere_events_11000_100_mixed_diameters_5_10_15_20.csv"
+TEST_CSV_PATH  = "/kaggle/input/datasets/anujkumarchaurasia/spheresimulation/sphere_events_11000_100_mixed_diameters_5_10_15_20.csv"
+
+# TEST-mode artifact folder created by this physical-sphere target file.
+INFERENCE_ARTIFACTS_FOLDER = "/kaggle/working/Sphere/3D_physical_sphere_eventstats_cdf_extent_lightweight_pretrained_model"
+
+# Test sphere behavior:
+#   "split"   -> use test spheres from split_sources.json.
+#   "all_csv" -> run every unique sphere_id in TEST_CSV_PATH.
+TEST_SOURCE_MODE = "split"
+
+# Labels for output folder names.
+case_label = "Sphere"
+run_label = "3D_physical_sphere_eventstats_cdf_extent_lightweight"
+
+# Event count is independent of the physical-sphere target.
+# Edit MIN_EVENTS_PER_SOURCE / MAX_EVENTS_PER_SOURCE for experiments using
+# 100, 500, or any other available number of events. Nothing in the target
+# construction is hard-coded to a particular event count.
+EVENT_COUNT_POLICY = "uniform_random_range"
+MIN_EVENTS_PER_SOURCE = 100
+MAX_EVENTS_PER_SOURCE = 100
+EVENTS_PER_SOURCE_TO_USE = 100
+FIXED_EVENTS_PER_SOURCE = EVENTS_PER_SOURCE_TO_USE
+PAD_VALUE = -999.0
+
+# Physical coordinate ranges.
+# The model output remains a 50 x 50 x 50 voxel probability grid.
+COORD_RANGES = {
+    "x": (0.0, 50.0),
+    "y": (0.0, 50.0),
+    "z": (-150.0, -100.0),
+}
+
+# Allowed sphere diameters.
+EXPECTED_SPHERE_DIAMETERS_MM = (5.0, 10.0, 15.0, 20.0)
+DIAMETER_MATCH_ATOL = 1e-6
+REQUIRE_ALL_EXPECTED_DIAMETERS_IN_CSV = False
+
+# Limits are applied independently for every diameter.
+MAX_PROJECTION_PNG_SAMPLES_PER_DIAMETER = 25
+MAX_3D_SCATTER_PNG_SAMPLES_PER_DIAMETER = 25
+
+# Complete physical-sphere target.
+# 0.0 = exact hard sphere, no Gaussian smoothing.
+# >0.0 = optional Gaussian smoothing applied only AFTER the complete sphere
+#        mask has been constructed. It never goes back to a single point.
+TARGET_SPHERE_SIGMA = 1.0
+
+# =========================================================
+# LIGHTWEIGHT SHAPE-AWARE HEATMAP LOSS SETTINGS
+# =========================================================
+# IMPORTANT DESIGN GOAL:
+# Keep the original fast model architecture and SpatialSoftmax output, while
+# adding only inexpensive, shape-agnostic supervision to reduce the tendency
+# to predict nearly the same spatial glow for different source extents.
+#
+# No diameter/radius is predicted or supplied as an input. The new marginal
+# CDF loss compares the full 1-D probability profiles along X/Y/Z, so it works
+# for spheres now and remains usable later for irregular 3-D source shapes.
+# The extent term is retained only as a secondary global width constraint.
+#
+# Unlike the previous experimental version, there is NO full 3-D voxel-L1
+# term and NO heavy decoder change.
+JSD_LOSS_WEIGHT = 1.00
+PROJECTION_SSIM_LOSS_WEIGHT = 0.20
+MARGINAL_CDF_LOSS_WEIGHT = 1.00
+EXTENT_LOSS_WEIGHT = 0.50
+
+# =========================================================
+# LIGHTWEIGHT EVENT-STATISTICS POOLING
+# =========================================================
+# The detector events are physically a set, while the BiLSTM treats them as a
+# sequence.  To retain the good localization learned by the BiLSTM but expose
+# more information about the population spread, we concatenate masked
+# mean/std/max statistics of learned event embeddings with the BiLSTM output.
+# This is inexpensive and shape-agnostic: no diameter/radius is supplied.
+EVENT_STATS_PROJECTION_DIM = 64
+USE_EVENT_STATS_POOLING = True
+MIN_TRAIN_SOURCES_PER_DIAMETER_WARNING = 50
+
+# TEST-mode visualization branches.
+# IMPORTANT: raw model predictions are NEVER Gaussian-filtered for the main
+# comparison anymore.  This removes the previous double-blur effect.
+#
+# gaussian_blur/
+#   -> Gaussian GT representation matching the trained artifact sigma,
+#      compared against the RAW prediction (prediction display sigma = 0).
+#
+# without_gaussian_blur/
+#   -> hard physical GT sphere (GT display sigma = 0), compared against the
+#      SAME RAW prediction. This branch is visualization-only; all numerical
+#      metrics remain based on the artifact-consistent GT and raw prediction.
+GAUSSIAN_RESULTS_FOLDER_NAME = "gaussian_blur"
+NO_GAUSSIAN_RESULTS_FOLDER_NAME = "without_gaussian_blur"
+
+# Kept for backward compatibility with older result naming.
+SPHERE_TARGET_RESULTS_FOLDER_NAME = "physical_sphere_target"
+SHARED_NUMERICAL_RESULTS_FOLDER_NAME = "shared_numerical_results"
+DIAMETER_PERFORMANCE_SUMMARY_FOLDER_NAME = "diameter_performance_summary"
+
+SAVE_ALL_PREDICTIONS_NPZ = False
+DISPLAY_FIRST_RESULT_IN_NOTEBOOK = True
+ZIP_RESULTS_AT_END = True
+
+# Training controls.
+TRAIN_EPOCHS = 350
+TRAIN_BATCH_SIZE = 32
+
+
+# =========================================================
+# KAGGLE PATH SETUP
+# =========================================================
+def is_kaggle_environment():
+    # Kept for backward-compatible print messages; now means "runtime paths exist".
+    return os.path.isdir(KAGGLE_INPUT_ROOT) and os.path.isdir(KAGGLE_WORKING_ROOT)
+
+
+def print_kaggle_input_tree(root=KAGGLE_INPUT_ROOT, max_depth=3, max_files_per_dir=12):
+    """Print a small tree to help you copy exact Kaggle paths."""
+    if not os.path.exists(root):
+        print(f"Input root does not exist: {root}")
+        return
+
+    root = os.path.abspath(root)
+    print(f"\nInput tree preview: {root}")
+    for current, dirs, files in os.walk(root):
+        rel = os.path.relpath(current, root)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth > max_depth:
+            dirs[:] = []
+            continue
+
+        indent = "  " * depth
+        name = os.path.basename(current) if rel != "." else os.path.basename(root)
+        print(f"{indent}{name}/")
+
+        for f in files[:max_files_per_dir]:
+            print(f"{indent}  {f}")
+        if len(files) > max_files_per_dir:
+            print(f"{indent}  ... {len(files) - max_files_per_dir} more files")
+
+
+def resolve_csv_path(user_path, purpose):
+    """
+    Resolve a spherical-source CSV path.
+
+    If the path is blank, search both:
+        /kaggle/input
+        /kaggle/working/outputs
+
+    Files whose names contain both "sphere" and "event" are preferred.
+    """
+    if user_path and os.path.exists(user_path):
+        return os.path.abspath(user_path)
+
+    if user_path and not os.path.exists(user_path):
+        raise FileNotFoundError(
+            f"{purpose} CSV path was set but does not exist:\n{user_path}\n"
+            "Check the exact Kaggle path or leave the setting blank for auto-find."
+        )
+
+    search_roots = [
+        KAGGLE_INPUT_ROOT,
+        os.path.join(KAGGLE_WORKING_ROOT, "outputs"),
+    ]
+
+    candidates = []
+    for root in search_roots:
+        if os.path.exists(root):
+            candidates.extend(
+                glob.glob(os.path.join(root, "**", "*.csv"), recursive=True)
+            )
+    candidates = sorted(set(candidates))
+
+    if not candidates:
+        print_kaggle_input_tree()
+        raise FileNotFoundError(
+            f"Could not auto-find a {purpose} CSV under {search_roots}. "
+            "Generate/upload the spherical event CSV or set "
+            "TRAIN_CSV_PATH/TEST_CSV_PATH manually."
+        )
+
+    def preference_key(path):
+        name = os.path.basename(path).lower()
+        sphere_event = ("sphere" in name and "event" in name)
+        event_only = "event" in name
+        return (not sphere_event, not event_only, path)
+
+    candidates = sorted(candidates, key=preference_key)
+    chosen = candidates[0]
+
+    print(f"Auto-selected {purpose} CSV:", chosen)
+    if len(candidates) > 1:
+        print("Other CSV files found:")
+        for p in candidates[:10]:
+            print(" ", p)
+        if len(candidates) > 10:
+            print(f"  ... {len(candidates) - 10} more")
+        print("Set TRAIN_CSV_PATH or TEST_CSV_PATH manually if this is not correct.")
+
+    return os.path.abspath(chosen)
+
+
+
+def find_artifact_folder(user_folder=""):
+    """Find the folder containing model/scaler/meta artifacts."""
+    required_core = ["best_model.keras", "scaler.pkl", "meta.json"]
+
+    def valid_folder(folder):
+        return all(os.path.exists(os.path.join(folder, name)) for name in required_core)
+
+    if user_folder:
+        user_folder = os.path.abspath(user_folder)
+        if not os.path.isdir(user_folder):
+            raise FileNotFoundError(f"INFERENCE_ARTIFACTS_FOLDER is not a folder: {user_folder}")
+        if not valid_folder(user_folder):
+            missing = [name for name in required_core if not os.path.exists(os.path.join(user_folder, name))]
+            raise FileNotFoundError(
+                f"INFERENCE_ARTIFACTS_FOLDER exists, but missing required files: {missing}\n"
+                f"Folder: {user_folder}"
+            )
+        return user_folder
+
+    search_roots = [KAGGLE_INPUT_ROOT, KAGGLE_WORKING_ROOT]
+    model_paths = []
+    for root in search_roots:
+        if os.path.exists(root):
+            model_paths.extend(glob.glob(os.path.join(root, "**", "best_model.keras"), recursive=True))
+
+    if not model_paths:
+        print_kaggle_input_tree()
+        raise FileNotFoundError(
+            "Could not find best_model.keras under /kaggle/input or /kaggle/working.\n"
+            "Put your pretrained model artifacts in the outputs folder or set INFERENCE_ARTIFACTS_FOLDER."
+        )
+
+    candidate_folders = sorted({os.path.dirname(p) for p in model_paths})
+
+    # Prefer folders that also have split_sources.json.
+    valid_with_split = []
+    valid_without_split = []
+    for folder in candidate_folders:
+        if valid_folder(folder):
+            if os.path.exists(os.path.join(folder, "split_sources.json")):
+                valid_with_split.append(folder)
+            else:
+                valid_without_split.append(folder)
+
+    valid = valid_with_split + valid_without_split
+    if not valid:
+        print("Found best_model.keras files, but no folder had scaler.pkl and meta.json too:")
+        for folder in candidate_folders:
+            print(" ", folder)
+        raise FileNotFoundError("No valid artifact folder found.")
+
+    chosen = valid[0]
+    print("Auto-selected inference artifacts folder:", chosen)
+    if len(valid) > 1:
+        print("Other valid artifact folders found:")
+        for folder in valid[:10]:
+            print(" ", folder)
+        if len(valid) > 10:
+            print(f"  ... {len(valid) - 10} more")
+        print("Set INFERENCE_ARTIFACTS_FOLDER manually if this is not the correct folder.")
+
+    return chosen
+
+
+OUTPUT_ROOT = KAGGLE_WORKING_ROOT
+TRAIN_ARTIFACTS_FOLDER = os.path.abspath(os.path.join(
+    OUTPUT_ROOT,
+    case_label,
+    f"{run_label}_pretrained_model"
+))
+TEST_RESULTS_FOLDER = os.path.abspath(os.path.join(
+    OUTPUT_ROOT,
+    case_label,
+    f"{run_label}_test_results"
+))
+
+if MODE == "train":
+    output_folder = TRAIN_ARTIFACTS_FOLDER
+elif MODE == "test":
+    output_folder = TEST_RESULTS_FOLDER
+else:
+    raise ValueError("MODE must be 'train' or 'test'")
+
+os.makedirs(TRAIN_ARTIFACTS_FOLDER, exist_ok=True)
+os.makedirs(TEST_RESULTS_FOLDER, exist_ok=True)
+os.makedirs(output_folder, exist_ok=True)
+
+print("Kaggle environment:", is_kaggle_environment())
+print("KAGGLE_INPUT_ROOT          :", KAGGLE_INPUT_ROOT)
+print("KAGGLE_WORKING_ROOT        :", KAGGLE_WORKING_ROOT)
+print("TRAIN_ARTIFACTS_FOLDER     :", TRAIN_ARTIFACTS_FOLDER)
+print("TEST_RESULTS_FOLDER        :", TEST_RESULTS_FOLDER)
+print(f"Active output folder ({MODE}):", output_folder)
+print("GPUs detected:", tf.config.list_physical_devices("GPU"))
+print("Event count policy          :", EVENT_COUNT_POLICY)
+print("Random events per source    :", MIN_EVENTS_PER_SOURCE, "to", MAX_EVENTS_PER_SOURCE)
+
+
+# =========================================================
+# SAVE/LOAD PATHS
+# =========================================================
+TRAIN_MODEL_PATH  = os.path.join(TRAIN_ARTIFACTS_FOLDER, "best_model.keras")
+TRAIN_SCALER_PATH = os.path.join(TRAIN_ARTIFACTS_FOLDER, "scaler.pkl")
+TRAIN_SPLIT_PATH  = os.path.join(TRAIN_ARTIFACTS_FOLDER, "split_sources.json")
+TRAIN_META_PATH   = os.path.join(TRAIN_ARTIFACTS_FOLDER, "meta.json")
+
+
+def get_inference_paths():
+    folder = find_artifact_folder(INFERENCE_ARTIFACTS_FOLDER)
+    model_path  = os.path.join(folder, "best_model.keras")
+    scaler_path = os.path.join(folder, "scaler.pkl")
+    split_path  = os.path.join(folder, "split_sources.json")
+    meta_path   = os.path.join(folder, "meta.json")
+    return folder, model_path, scaler_path, split_path, meta_path
+
+
+# =========================================================
+# KERAS 3 FIX FOR OLD SAVED Lambda event_mask LAYER
+# =========================================================
+def patch_keras_lambda_event_mask_output_shape():
+    """
+    Some Keras 3 versions cannot infer the saved Lambda layer output shape
+    for the event_mask layer when loading an old .keras model.
+
+    Saved input shape is usually:
+        (batch, events, 1, features)
+
+    event_mask output shape should be:
+        (batch, events)
+    """
+    try:
+        from keras.src.layers.core.lambda_layer import Lambda as KerasLambda
+    except Exception:
+        try:
+            from keras.layers import Lambda as KerasLambda
+        except Exception:
+            KerasLambda = layers.Lambda
+
+    if getattr(KerasLambda, "_compt3d_event_mask_patch_applied", False):
+        return
+
+    original_compute_output_shape = KerasLambda.compute_output_shape
+
+    def patched_compute_output_shape(self, input_shape):
+        if getattr(self, "name", None) == "event_mask":
+            return (input_shape[0], input_shape[1])
+        return original_compute_output_shape(self, input_shape)
+
+    KerasLambda.compute_output_shape = patched_compute_output_shape
+    KerasLambda._compt3d_event_mask_patch_applied = True
+
+
+patch_keras_lambda_event_mask_output_shape()
+
+
+# =========================================================
+# Matplotlib + SSIM setup
+# =========================================================
+mpl.rcParams.update({
+    "image.interpolation": "nearest",
+    "image.resample": False,
+})
+
+try:
+    from skimage.metrics import structural_similarity as ssim
+    SKIMAGE_OK = True
+except Exception as e:
+    print("Warning: scikit-image not available; SSIM will be skipped.", e)
+    SKIMAGE_OK = False
+
+
+# =========================================================
+# REPRODUCIBILITY
+# =========================================================
+SEED = 42
+os.environ["PYTHONHASHSEED"] = str(SEED)
+os.environ["TF_DETERMINISTIC_OPS"] = "1"
+np.random.seed(SEED)
+random.seed(SEED)
+tf.random.set_seed(SEED)
+
+try:
+    tf.config.threading.set_intra_op_parallelism_threads(1)
+    tf.config.threading.set_inter_op_parallelism_threads(1)
+except RuntimeError:
+    # Happens if TensorFlow runtime was already initialized in this notebook.
+    pass
+
+
+# =========================================================
+# COORDINATE RANGE HELPERS
+# =========================================================
+def normalize_coord_ranges(coord_ranges):
+    out = {}
+    for axis in ["x", "y", "z"]:
+        if axis not in coord_ranges:
+            raise ValueError(f"Missing axis '{axis}' in coord_ranges")
+        lo, hi = coord_ranges[axis]
+        out[axis] = (float(lo), float(hi))
+    return out
+
+
+def get_coord_ranges_from_meta(meta):
+    if isinstance(meta, dict) and "coord_ranges" in meta:
+        return normalize_coord_ranges(meta["coord_ranges"])
+    print("Warning: meta.json has no coord_ranges; using current COORD_RANGES.")
+    return normalize_coord_ranges(COORD_RANGES)
+
+
+def coord_to_idx_axis(v, axis, bins=50, coord_ranges=None):
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    vmin, vmax = coord_ranges[axis]
+    if vmax == vmin:
+        raise ValueError(f"Invalid range for axis {axis}: min=max={vmin}")
+
+    t = (float(v) - vmin) / (vmax - vmin)
+    return int(np.clip(round(t * (bins - 1)), 0, bins - 1))
+
+
+def idx_to_coord_axis(i, axis, bins=50, coord_ranges=None):
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    vmin, vmax = coord_ranges[axis]
+    if bins <= 1:
+        return float(vmin)
+    t = float(i) / float(bins - 1)
+    return float(vmin + t * (vmax - vmin))
+
+
+def coord_to_grid_0_50_axis(v, axis, coord_ranges=None):
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    vmin, vmax = coord_ranges[axis]
+    t = (float(v) - vmin) / (vmax - vmin)
+    return float(np.clip(t * 50.0, 0.0, 50.0))
+
+
+def idx_to_grid_0_50_axis(i, bins=50):
+    return float(i * 50.0 / float(bins - 1))
+
+
+def idx_to_coord(ix, iy, iz, bins=50, coord_ranges=None):
+    x = idx_to_coord_axis(ix, "x", bins=bins, coord_ranges=coord_ranges)
+    y = idx_to_coord_axis(iy, "y", bins=bins, coord_ranges=coord_ranges)
+    z = idx_to_coord_axis(iz, "z", bins=bins, coord_ranges=coord_ranges)
+    return x, y, z
+
+
+def axis_extent(axis_a, axis_b, coord_ranges=None):
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+    return [
+        coord_ranges[axis_a][0], coord_ranges[axis_a][1],
+        coord_ranges[axis_b][0], coord_ranges[axis_b][1],
+    ]
+
+
+def axis_ticks(axis, coord_ranges=None, n=6):
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+    lo, hi = coord_ranges[axis]
+    return np.linspace(lo, hi, n)
+
+
+def patch_loaded_model_lambda_globals(model):
+    """
+    Old saved Keras Lambda layers can deserialize with a function whose
+    global namespace does not contain tf. Inject required symbols after load_model().
+    """
+    try:
+        lambda_class = layers.Lambda
+    except Exception:
+        lambda_class = None
+
+    for layer in model._flatten_layers(include_self=True, recursive=True):
+        if lambda_class is not None and isinstance(layer, lambda_class):
+            fn = getattr(layer, "function", None)
+            if fn is not None and hasattr(fn, "__globals__"):
+                fn.__globals__["tf"] = tf
+                fn.__globals__["np"] = np
+                fn.__globals__["PAD_VALUE"] = PAD_VALUE
+
+    return model
+
+
+# =========================================================
+# EVENT COUNT HELPERS
+# =========================================================
+def validate_random_event_range(min_events=None, max_events=None):
+    if min_events is None:
+        min_events = MIN_EVENTS_PER_SOURCE
+    if max_events is None:
+        max_events = MAX_EVENTS_PER_SOURCE
+
+    min_events = int(min_events)
+    max_events = int(max_events)
+
+    if min_events <= 0:
+        raise ValueError("MIN_EVENTS_PER_SOURCE must be a positive integer")
+    if max_events < min_events:
+        raise ValueError(
+            "MAX_EVENTS_PER_SOURCE must be greater than or equal to "
+            "MIN_EVENTS_PER_SOURCE"
+        )
+    return min_events, max_events
+
+
+def choose_target_event_count(observed_counts):
+    """Return the fixed/padded sequence length required by the active policy."""
+    unique_counts = sorted(set(int(c) for c in observed_counts))
+
+    if EVENT_COUNT_POLICY == "uniform_random_range":
+        _, max_events = validate_random_event_range()
+        return max_events
+    if EVENT_COUNT_POLICY == "exact_drop_short":
+        if EVENTS_PER_SOURCE_TO_USE is None:
+            raise ValueError(
+                "Set EVENTS_PER_SOURCE_TO_USE when "
+                "EVENT_COUNT_POLICY='exact_drop_short'"
+            )
+        return int(EVENTS_PER_SOURCE_TO_USE)
+    if EVENT_COUNT_POLICY == "auto":
+        return int(max(unique_counts))
+    if EVENT_COUNT_POLICY == "min":
+        return min(unique_counts)
+    if EVENT_COUNT_POLICY == "max":
+        return max(unique_counts)
+    if EVENT_COUNT_POLICY == "fixed":
+        if FIXED_EVENTS_PER_SOURCE is None:
+            raise ValueError(
+                "Set FIXED_EVENTS_PER_SOURCE when EVENT_COUNT_POLICY='fixed'"
+            )
+        return int(FIXED_EVENTS_PER_SOURCE)
+
+    raise ValueError(
+        "EVENT_COUNT_POLICY must be 'uniform_random_range', "
+        "'exact_drop_short', 'auto', 'min', 'max', or 'fixed'"
+    )
+
+
+def select_uniform_random_events(
+    X,
+    source_points,
+    rng,
+    min_events=None,
+    max_events=None,
+):
+    """
+    Select detector rows and their matching physical emission points using
+    exactly the same indices.
+
+    With MIN_EVENTS_PER_SOURCE = MAX_EVENTS_PER_SOURCE = 100 and a 100-row
+    sphere, every event is retained and no sampling loss occurs.
+    """
+    min_events, max_events = validate_random_event_range(min_events, max_events)
+
+    X = np.asarray(X, dtype=np.float32)
+    source_points = np.asarray(source_points, dtype=np.float32)
+
+    if X.ndim != 2:
+        raise ValueError(f"X must be 2-D, received shape {X.shape}")
+    if source_points.ndim != 2 or source_points.shape[1] != 3:
+        raise ValueError(
+            "source_points must have shape (events, 3), received "
+            f"{source_points.shape}"
+        )
+    if X.shape[0] != source_points.shape[0]:
+        raise ValueError(
+            "Detector-event rows and source-point rows must have equal length."
+        )
+
+    n_available = int(X.shape[0])
+    if n_available < min_events:
+        return None, None, None
+
+    upper = min(max_events, n_available)
+    selected_count = int(rng.integers(min_events, upper + 1))
+
+    if selected_count == n_available:
+        idx = np.arange(n_available, dtype=np.int64)
+    else:
+        idx = np.sort(
+            rng.choice(n_available, size=selected_count, replace=False)
+        )
+
+    return (
+        X[idx].astype(np.float32),
+        source_points[idx].astype(np.float32),
+        selected_count,
+    )
+
+
+def normalize_sphere_record(record):
+    """Return (sphere_id, centre_x, centre_y, centre_z, diameter)."""
+    if isinstance(record, dict):
+        sphere_id = record.get("sphere_id")
+        cx = record.get("sphere_center_x")
+        cy = record.get("sphere_center_y")
+        cz = record.get("sphere_center_z")
+        diameter = record.get("sphere_diameter", np.nan)
+        return (
+            None if sphere_id is None else int(sphere_id),
+            float(cx),
+            float(cy),
+            float(cz),
+            float(diameter),
+        )
+
+    values = list(record)
+    if len(values) == 5:
+        sphere_id, cx, cy, cz, diameter = values
+        return int(sphere_id), float(cx), float(cy), float(cz), float(diameter)
+    if len(values) == 4:
+        sphere_id, cx, cy, cz = values
+        return int(sphere_id), float(cx), float(cy), float(cz), float("nan")
+    if len(values) == 3:
+        cx, cy, cz = values
+        return None, float(cx), float(cy), float(cz), float("nan")
+
+    raise ValueError(f"Unsupported sphere record: {record}")
+
+
+def sphere_record_to_json(record):
+    sphere_id, cx, cy, cz, diameter = normalize_sphere_record(record)
+    return {
+        "sphere_id": None if sphere_id is None else int(sphere_id),
+        "sphere_center_x": float(cx),
+        "sphere_center_y": float(cy),
+        "sphere_center_z": float(cz),
+        "sphere_diameter": None if np.isnan(diameter) else float(diameter),
+    }
+
+
+def summarize_diameter_counts(sphere_records, split_name, warn_threshold=None):
+    """Print source counts per configured diameter for one split.
+
+    This is a diagnostic only. It does not feed diameter information to the
+    model and therefore remains compatible with future irregular-shape work.
+    """
+    counts = {}
+    for record in sphere_records:
+        _, _, _, _, diameter = normalize_sphere_record(record)
+        key = float(diameter)
+        counts[key] = counts.get(key, 0) + 1
+
+    print(f"\nSphere counts by diameter for {split_name}:")
+    for diameter in sorted(counts):
+        print(f"  {diameter:g} mm: {counts[diameter]} spheres")
+
+    if warn_threshold is not None:
+        low = {d: n for d, n in counts.items() if n < int(warn_threshold)}
+        if low:
+            print(
+                f"  NOTE: some {split_name} diameter groups contain fewer than "
+                f"{int(warn_threshold)} unique sources: {low}. "
+                "The model may still learn a common/average spatial template; "
+                "increasing unique physical source diversity is recommended."
+            )
+    return counts
+
+
+def sample_variable_split(
+    raw_inputs,
+    raw_source_points,
+    coords,
+    spheres,
+    split_name,
+    rng,
+    min_events=None,
+    max_events=None,
+):
+    """Select matching detector events and physical source points per sphere."""
+    min_events, max_events = validate_random_event_range(min_events, max_events)
+
+    selected_inputs = []
+    selected_source_points = []
+    selected_coords = []
+    selected_spheres = []
+    manifest_rows = []
+    skipped_short = []
+
+    for X, source_points, coord, sphere in zip(
+        raw_inputs,
+        raw_source_points,
+        coords,
+        spheres,
+    ):
+        n_available = int(X.shape[0])
+        selected_X, selected_points, selected_count = select_uniform_random_events(
+            X,
+            source_points,
+            rng,
+            min_events=min_events,
+            max_events=max_events,
+        )
+
+        sphere_id, cx, cy, cz, diameter = normalize_sphere_record(sphere)
+
+        if selected_X is None:
+            skipped_short.append((sphere_id, n_available))
+            continue
+
+        selected_inputs.append(selected_X)
+        selected_source_points.append(selected_points)
+        selected_coords.append(coord)
+        selected_spheres.append(sphere)
+        manifest_rows.append(
+            {
+                "sphere_id": int(sphere_id),
+                "sphere_center_x": float(cx),
+                "sphere_center_y": float(cy),
+                "sphere_center_z": float(cz),
+                "sphere_diameter": float(diameter),
+                "dataset_split": str(split_name),
+                "available_events": n_available,
+                "selected_events": int(selected_count),
+                "padded_sequence_length": int(max_events),
+                "target_representation": "diameter_aware_physical_sphere_mask",
+                "gaussian_sigma": float(TARGET_SPHERE_SIGMA),
+            }
+        )
+
+    print(f"\nEvent selection for {split_name}:")
+    print(f"  Requested range: {min_events} to {max_events} events per sphere")
+    print(f"  Spheres kept: {len(selected_spheres)}")
+    print(
+        f"  Spheres dropped because they had fewer than "
+        f"{min_events} events: {len(skipped_short)}"
+    )
+    if skipped_short:
+        print("  Example dropped sphere IDs:", skipped_short[:5])
+
+    if manifest_rows:
+        selected_counts = np.asarray(
+            [row["selected_events"] for row in manifest_rows],
+            dtype=np.int32,
+        )
+        print(
+            "  Selected-event statistics: "
+            f"min={selected_counts.min()}, "
+            f"max={selected_counts.max()}, "
+            f"mean={selected_counts.mean():.2f}"
+        )
+
+    return (
+        selected_inputs,
+        selected_source_points,
+        np.asarray(selected_coords, dtype=np.float32),
+        selected_spheres,
+        manifest_rows,
+    )
+
+
+def pad_event_count(X, target_count, pad_value=PAD_VALUE):
+    n = X.shape[0]
+    if n > target_count:
+        raise ValueError(f"Cannot pad because n={n} > target_count={target_count}")
+    if n == target_count:
+        return X.astype(np.float32)
+
+    pad = np.full(
+        (target_count - n, X.shape[1]),
+        pad_value,
+        dtype=np.float32,
+    )
+    return np.vstack([X.astype(np.float32), pad]).astype(np.float32)
+
+
+def transform_and_pad_sequence(X_raw, scaler, target_count, pad_value=PAD_VALUE):
+    X_scaled = scaler.transform(np.nan_to_num(X_raw)).astype(np.float32)
+    return pad_event_count(X_scaled, target_count, pad_value=pad_value)
+
+
+# =========================================================
+# PLOTTING HELPERS
+# =========================================================
+def plot_training_history(history):
+    hist = history.history
+    plt.figure(figsize=(12, 4))
+
+    plt.subplot(1, 2, 1)
+    if "loss" in hist:
+        plt.plot(range(1, len(hist["loss"]) + 1), hist["loss"], label="Training Loss")
+    if "val_loss" in hist:
+        plt.plot(range(1, len(hist["val_loss"]) + 1), hist["val_loss"], label="Validation Loss")
+    plt.title("Loss")
+    plt.xlabel("Epochs")
+    plt.ylabel("Loss")
+    plt.legend()
+
+    plt.subplot(1, 2, 2)
+    metric_keys = [k for k in hist.keys() if k not in ("loss", "val_loss") and not k.startswith("val_")]
+    if metric_keys:
+        for m in metric_keys:
+            plt.plot(range(1, len(hist[m]) + 1), hist[m], label=m)
+            vm = f"val_{m}"
+            if vm in hist:
+                plt.plot(range(1, len(hist[vm]) + 1), hist[vm], label=vm)
+        plt.title("Aux Metrics")
+        plt.xlabel("Epochs")
+        plt.ylabel("Value")
+        plt.legend()
+    else:
+        plt.axis("off")
+        plt.text(0.5, 0.5, "No extra metrics logged", ha="center", va="center", transform=plt.gca().transAxes)
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_folder, "training_history.png"), dpi=150)
+    plt.close()
+
+
+def _projection_density(coords_physical, pair="xy", bins=50, sigma=0.0, coord_ranges=None):
+    """Create an unsmoothed event-count projection."""
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+
+    coords_physical = np.asarray(coords_physical, dtype=np.float32)
+    grid = np.zeros((bins, bins), dtype=np.float64)
+
+    xs = np.array([
+        coord_to_idx_axis(v, "x", bins=bins, coord_ranges=coord_ranges)
+        for v in coords_physical[:, 0]
+    ])
+    ys = np.array([
+        coord_to_idx_axis(v, "y", bins=bins, coord_ranges=coord_ranges)
+        for v in coords_physical[:, 1]
+    ])
+    zs = np.array([
+        coord_to_idx_axis(v, "z", bins=bins, coord_ranges=coord_ranges)
+        for v in coords_physical[:, 2]
+    ])
+
+    if pair == "xy":
+        np.add.at(grid, (ys, xs), 1)
+    elif pair == "xz":
+        np.add.at(grid, (zs, xs), 1)
+    elif pair == "yz":
+        np.add.at(grid, (zs, ys), 1)
+    else:
+        raise ValueError("pair must be 'xy', 'xz', or 'yz'")
+
+    if grid.max() > 0:
+        grid /= grid.max()
+    return grid
+
+
+def plot_target_density(coords_physical, name, coord_ranges=None):
+    """Plot unsmoothed event-position density across the complete split."""
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+
+    xy = _projection_density(coords_physical, pair="xy", coord_ranges=coord_ranges)
+    xz = _projection_density(coords_physical, pair="xz", coord_ranges=coord_ranges)
+    yz = _projection_density(coords_physical, pair="yz", coord_ranges=coord_ranges)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.8))
+    panels = [
+        (axes[0], xy, f"Unsmoothed Source-Event Density XY: {name}", "x", "y"),
+        (axes[1], xz, f"Unsmoothed Source-Event Density XZ: {name}", "x", "z"),
+        (axes[2], yz, f"Unsmoothed Source-Event Density YZ: {name}", "y", "z"),
+    ]
+
+    for ax, grid, title, axis_a, axis_b in panels:
+        im = ax.imshow(
+            grid,
+            cmap="hot",
+            origin="lower",
+            extent=axis_extent(axis_a, axis_b, coord_ranges=coord_ranges),
+            vmin=0,
+            vmax=1,
+            interpolation="nearest",
+        )
+        ax.set_title(title)
+        ax.set_xlabel(axis_a.upper())
+        ax.set_ylabel(axis_b.upper())
+        ax.set_xticks(axis_ticks(axis_a, coord_ranges=coord_ranges))
+        ax.set_yticks(axis_ticks(axis_b, coord_ranges=coord_ranges))
+        ax.set_xlim(coord_ranges[axis_a][0], coord_ranges[axis_a][1])
+        ax.set_ylim(coord_ranges[axis_b][0], coord_ranges[axis_b][1])
+        ax.set_aspect("auto")
+        fig.colorbar(im, ax=ax, label="Normalized event count")
+
+    fig.tight_layout()
+    fig.savefig(os.path.join(output_folder, f"target_density_{name}.png"), dpi=150)
+    plt.close(fig)
+
+
+def plot_pred_vs_true(
+    true_coords,
+    pred_coords,
+    tag,
+    coord_ranges=None,
+    output_dir=None,
+):
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    if output_dir is None:
+        output_dir = output_folder
+    os.makedirs(output_dir, exist_ok=True)
+
+    fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+
+    labels = [("X", 0, "x"), ("Y", 1, "y"), ("Z", 2, "z")]
+    for ax, (lbl, idx, axis) in zip(axes, labels):
+        lo, hi = coord_ranges[axis]
+        ax.scatter(true_coords[:, idx], pred_coords[:, idx], s=8, alpha=0.6)
+        ax.set_xlabel(f"True {lbl}")
+        ax.set_ylabel(f"Pred {lbl}")
+        ax.set_title(f"Pred vs True ({lbl}) - {tag}")
+        ax.set_xlim(lo, hi)
+        ax.set_ylim(lo, hi)
+        ax.plot([lo, hi], [lo, hi])
+        ax.set_aspect("equal", "box")
+
+    plt.tight_layout()
+    out_path = os.path.join(output_dir, f"pred_vs_true_xyz_{tag}.png")
+    plt.savefig(out_path, dpi=150)
+    plt.close()
+    return out_path
+
+def _hist_moments_with_edges(data, edges):
+    counts, _ = np.histogram(data, bins=edges)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    total = counts.sum()
+    if total == 0:
+        return {"mean": 0.0, "var": 0.0, "std": 0.0, "edges": edges}
+    probs = counts / total
+    mean = float(np.sum(probs * centers))
+    var = float(np.sum(probs * (centers - mean) ** 2))
+    std = float(np.sqrt(var))
+    return {"mean": mean, "var": var, "std": std, "edges": edges}
+
+
+def plot_hist_with_moments(data, title_base, xlabel, out_path, bins=30, clip_percentiles=None):
+    if clip_percentiles is None:
+        edges = np.histogram_bin_edges(data, bins=bins)
+    else:
+        lo, hi = np.percentile(data, clip_percentiles)
+        if lo == hi:
+            lo, hi = float(np.min(data)), float(np.max(data))
+        edges = np.linspace(lo, hi, bins + 1)
+
+    stats = _hist_moments_with_edges(data, edges)
+
+    plt.figure(figsize=(12, 6))
+    plt.hist(data, bins=edges, edgecolor="black", linewidth=1.0)
+    plt.xlabel(xlabel)
+    plt.ylabel("Test Sets")
+    plt.xlim(edges[0], edges[-1])
+
+    mu, sigma_val = stats["mean"], stats["std"]
+    ymin, ymax = plt.gca().get_ylim()
+    plt.axvline(mu, linestyle="--", linewidth=2)
+    m_minus = mu - sigma_val
+    m_plus = mu + sigma_val
+    plt.axvline(m_minus, linestyle=":", linewidth=2)
+    plt.axvline(m_plus, linestyle=":", linewidth=2)
+    plt.fill_between([m_minus, m_plus], ymin, ymax, alpha=0.08)
+
+    plt.title(f"{title_base}\nμ={mu:.3f}, σ²={stats['var']:.3f}, σ={sigma_val:.3f}")
+    txt = r"$\sigma^2=\sum p_i(c_i-\mu)^2$ (bin-center, same bins as plot)"
+    plt.gca().text(
+        0.99,
+        0.95,
+        txt,
+        transform=plt.gca().transAxes,
+        ha="right",
+        va="top",
+        bbox=dict(facecolor="white", alpha=0.85, edgecolor="black"),
+    )
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=150)
+    plt.close()
+
+    return stats
+
+
+def _sum_projections(volume_zyx):
+    volume_zyx = np.asarray(volume_zyx, dtype=np.float32)
+    proj_xy = np.sum(volume_zyx, axis=0)  # [y, x]
+    proj_xz = np.sum(volume_zyx, axis=1)  # [z, x]
+    proj_yz = np.sum(volume_zyx, axis=2)  # [z, y]
+    return proj_xy, proj_xz, proj_yz
+
+
+def _normalize_panel(image):
+    image = np.asarray(image, dtype=np.float32)
+    maximum = float(np.max(image)) if image.size else 0.0
+    if maximum > 0.0:
+        return image / maximum
+    return image
+
+
+def probability_center_of_mass(volume_zyx, bins=50, coord_ranges=None):
+    """Convert a 3-D probability volume into its physical centre of mass."""
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    volume = np.asarray(volume_zyx, dtype=np.float64)
+    total = float(volume.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        iz, iy, ix = np.unravel_index(np.argmax(volume), volume.shape)
+        return idx_to_coord(ix, iy, iz, bins=bins, coord_ranges=coord_ranges)
+
+    z_indices = np.arange(volume.shape[0], dtype=np.float64)[:, None, None]
+    y_indices = np.arange(volume.shape[1], dtype=np.float64)[None, :, None]
+    x_indices = np.arange(volume.shape[2], dtype=np.float64)[None, None, :]
+
+    iz = float(np.sum(volume * z_indices) / total)
+    iy = float(np.sum(volume * y_indices) / total)
+    ix = float(np.sum(volume * x_indices) / total)
+
+    px = idx_to_coord_axis(ix, "x", bins=bins, coord_ranges=coord_ranges)
+    py = idx_to_coord_axis(iy, "y", bins=bins, coord_ranges=coord_ranges)
+    pz = idx_to_coord_axis(iz, "z", bins=bins, coord_ranges=coord_ranges)
+    return float(px), float(py), float(pz)
+
+
+def diameter_folder_name(diameter):
+    """Return a filesystem-safe folder name, for example diameter_5p0_mm."""
+    diameter = float(diameter)
+    if not np.isfinite(diameter):
+        raise ValueError(f"Invalid sphere diameter: {diameter}")
+
+    text = f"{diameter:.6f}".rstrip("0").rstrip(".")
+    if "." not in text:
+        text += ".0"
+    text = text.replace("-", "minus_").replace(".", "p")
+    return f"diameter_{text}_mm"
+
+
+def canonicalize_expected_diameter(value):
+    """Map a numeric diameter to exactly one configured diameter."""
+    value = float(value)
+    matches = [
+        expected
+        for expected in EXPECTED_SPHERE_DIAMETERS_MM
+        if np.isclose(value, expected, rtol=0.0, atol=DIAMETER_MATCH_ATOL)
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Unsupported sphere diameter {value:g} mm. Expected only "
+            f"{list(EXPECTED_SPHERE_DIAMETERS_MM)} mm."
+        )
+    return float(matches[0])
+
+
+def save_volume_comparison(
+    i,
+    true_center_xyz,
+    true_source_points_xyz,
+    pred_volume_50x50x50,
+    coord_ranges=None,
+    output_dir=None,
+    sphere_id=None,
+    sphere_diameter=None,
+    target_sigma=None,
+    training_target_sigma=None,
+    prediction_visualization_sigma=0.0,
+    visualization_label=None,
+):
+    """
+    Save a GT/prediction comparison without altering the raw model output.
+
+    target_sigma controls only the GT representation drawn in this figure.
+    training_target_sigma records the sigma used to train the loaded artifact.
+    prediction_visualization_sigma is retained for compatibility, but the main
+    branches now pass 0.0 so the prediction is never double-blurred.
+
+    Predicted COM, numerical metrics, SSIM inputs, saved predictions, and the
+    model output always use the original raw pred_volume_50x50x50.
+    """
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    if output_dir is None:
+        output_dir = output_folder
+    os.makedirs(output_dir, exist_ok=True)
+
+    true_source_points_xyz = np.asarray(true_source_points_xyz, dtype=np.float32)
+    if target_sigma is None:
+        target_sigma = TARGET_SPHERE_SIGMA
+    target_sigma = float(target_sigma)
+
+    if training_target_sigma is None:
+        training_target_sigma = target_sigma
+    training_target_sigma = float(training_target_sigma)
+
+    prediction_visualization_sigma = float(prediction_visualization_sigma)
+    if prediction_visualization_sigma < 0.0:
+        raise ValueError("prediction_visualization_sigma cannot be negative")
+
+    if sphere_diameter is None:
+        raise ValueError("sphere_diameter is required for the physical-sphere GT")
+
+    gt = make_physical_sphere_volume(
+        true_center_xyz,
+        sphere_diameter,
+        bins=50,
+        sigma=target_sigma,
+        normalize="sum",
+        coord_ranges=coord_ranges,
+    )
+
+    px, py, pz = probability_center_of_mass(
+        pred_volume_50x50x50,
+        bins=50,
+        coord_ranges=coord_ranges,
+    )
+
+    pred_for_display = np.asarray(pred_volume_50x50x50, dtype=np.float32)
+    if prediction_visualization_sigma > 0.0:
+        pred_for_display = gaussian_filter(
+            pred_for_display,
+            sigma=prediction_visualization_sigma,
+        ).astype(np.float32)
+
+    gt_xy, gt_xz, gt_yz = [_normalize_panel(x) for x in _sum_projections(gt)]
+    pr_xy, pr_xz, pr_yz = [
+        _normalize_panel(x) for x in _sum_projections(pred_for_display)
+    ]
+
+    fig, axes = plt.subplots(2, 3, figsize=(15, 9), facecolor="white")
+    panels = [
+        (axes[0, 0], gt_xy, "GT physical sphere XY", "x", "y", true_center_xyz[0], true_center_xyz[1]),
+        (axes[0, 1], gt_xz, "GT physical sphere XZ", "x", "z", true_center_xyz[0], true_center_xyz[2]),
+        (axes[0, 2], gt_yz, "GT physical sphere YZ", "y", "z", true_center_xyz[1], true_center_xyz[2]),
+        (axes[1, 0], pr_xy, "Predicted physical-source probability XY", "x", "y", px, py),
+        (axes[1, 1], pr_xz, "Predicted physical-source probability XZ", "x", "z", px, pz),
+        (axes[1, 2], pr_yz, "Predicted physical-source probability YZ", "y", "z", py, pz),
+    ]
+
+    radius = float(sphere_diameter) / 2.0
+
+    for row_index, (ax, img, title, axis_a, axis_b, marker_a, marker_b) in enumerate(panels):
+        im = ax.imshow(
+            img,
+            cmap="hot",
+            origin="lower",
+            extent=axis_extent(axis_a, axis_b, coord_ranges=coord_ranges),
+            vmin=0.0,
+            vmax=1.0,
+            interpolation="nearest",
+        )
+        ax.scatter(
+            [marker_a],
+            [marker_b],
+            marker="x" if row_index < 3 else "+",
+            s=90,
+            linewidths=2.0,
+            label="True centre" if row_index < 3 else "Predicted COM (raw prediction)",
+        )
+
+        if row_index < 3:
+            ax.add_patch(
+                Circle(
+                    (marker_a, marker_b),
+                    radius=radius,
+                    fill=False,
+                    linewidth=1.5,
+                    linestyle="--",
+                    label="Known sphere boundary",
+                )
+            )
+
+        ax.set_title(title)
+        ax.set_xlabel(axis_a.upper())
+        ax.set_ylabel(axis_b.upper())
+        ax.set_xticks(axis_ticks(axis_a, coord_ranges=coord_ranges))
+        ax.set_yticks(axis_ticks(axis_b, coord_ranges=coord_ranges))
+        ax.set_xlim(coord_ranges[axis_a][0], coord_ranges[axis_a][1])
+        ax.set_ylim(coord_ranges[axis_b][0], coord_ranges[axis_b][1])
+        ax.set_aspect("equal", adjustable="box")
+        ax.legend(loc="upper right", fontsize=7)
+        fig.colorbar(im, ax=ax, label="Normalized projected density")
+
+    title_parts = [
+        f"Sample {int(i)}",
+        f"{len(true_source_points_xyz)} physical emission events",
+        f"Training target sigma={training_target_sigma:g}",
+        f"GT display sigma={target_sigma:g}",
+        f"Prediction display sigma={prediction_visualization_sigma:g}",
+        f"True centre=({true_center_xyz[0]:.2f}, {true_center_xyz[1]:.2f}, {true_center_xyz[2]:.2f})",
+        f"Predicted COM=({px:.2f}, {py:.2f}, {pz:.2f})",
+    ]
+    if visualization_label:
+        title_parts.append(str(visualization_label))
+    if sphere_id is not None:
+        title_parts.append(f"sphere_id={int(sphere_id)}")
+    if sphere_diameter is not None:
+        title_parts.append(f"diameter={float(sphere_diameter):g} mm")
+
+    fig.suptitle(" | ".join(title_parts), fontsize=11)
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
+
+    out_path = os.path.join(output_dir, f"volume_pred_{int(i):05d}.png")
+    fig.savefig(out_path, dpi=250)
+    plt.close(fig)
+    return out_path
+
+def save_volume_3d_scatter(
+    i,
+    true_center_xyz,
+    true_source_points_xyz,
+    pred_volume_50x50x50,
+    sphere_diameter=None,
+    coord_ranges=None,
+    top_k=800,
+    output_dir=None,
+):
+    """Save actual emission points and the raw predicted probability volume."""
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    if output_dir is None:
+        output_dir = output_folder
+    os.makedirs(output_dir, exist_ok=True)
+
+    true_source_points_xyz = np.asarray(true_source_points_xyz, dtype=np.float32)
+    vol = np.asarray(pred_volume_50x50x50, dtype=np.float32)
+    flat = vol.ravel()
+    k = int(min(top_k, flat.size))
+
+    if k <= 0 or float(flat.max()) <= 0:
+        return None
+
+    top_idx = np.argpartition(flat, -k)[-k:]
+    vals = flat[top_idx]
+    keep = vals > 0
+    top_idx = top_idx[keep]
+    vals = vals[keep]
+    if len(top_idx) == 0:
+        return None
+
+    izs, iys, ixs = np.unravel_index(top_idx, vol.shape)
+    xs = np.array([
+        idx_to_coord_axis(ix, "x", bins=50, coord_ranges=coord_ranges)
+        for ix in ixs
+    ])
+    ys = np.array([
+        idx_to_coord_axis(iy, "y", bins=50, coord_ranges=coord_ranges)
+        for iy in iys
+    ])
+    zs = np.array([
+        idx_to_coord_axis(iz, "z", bins=50, coord_ranges=coord_ranges)
+        for iz in izs
+    ])
+
+    px, py, pz = probability_center_of_mass(
+        vol,
+        bins=50,
+        coord_ranges=coord_ranges,
+    )
+
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection="3d")
+
+    pred_scatter = ax.scatter(
+        xs,
+        ys,
+        zs,
+        c=vals,
+        cmap="hot",
+        s=9,
+        alpha=0.45,
+        label="Predicted probability voxels",
+    )
+    ax.scatter(
+        true_source_points_xyz[:, 0],
+        true_source_points_xyz[:, 1],
+        true_source_points_xyz[:, 2],
+        s=18,
+        alpha=0.85,
+        label=f"True emission points ({len(true_source_points_xyz)})",
+    )
+    ax.scatter(
+        [true_center_xyz[0]],
+        [true_center_xyz[1]],
+        [true_center_xyz[2]],
+        marker="x",
+        s=120,
+        linewidths=3,
+        label="True sphere centre",
+    )
+    ax.scatter(
+        [px],
+        [py],
+        [pz],
+        marker="+",
+        s=130,
+        linewidths=3,
+        label="Predicted centre of mass",
+    )
+
+    if sphere_diameter is not None:
+        radius = float(sphere_diameter) / 2.0
+        u = np.linspace(0.0, 2.0 * np.pi, 28)
+        v = np.linspace(0.0, np.pi, 14)
+        wire_x = true_center_xyz[0] + radius * np.outer(np.cos(u), np.sin(v))
+        wire_y = true_center_xyz[1] + radius * np.outer(np.sin(u), np.sin(v))
+        wire_z = true_center_xyz[2] + radius * np.outer(np.ones_like(u), np.cos(v))
+        ax.plot_wireframe(
+            wire_x,
+            wire_y,
+            wire_z,
+            linewidth=0.35,
+            alpha=0.35,
+        )
+
+    ax.set_title(
+        f"3D physical-sphere result sample {i} | target sigma={TARGET_SPHERE_SIGMA:g}\n"
+        f"True centre=({true_center_xyz[0]:.2f}, {true_center_xyz[1]:.2f}, {true_center_xyz[2]:.2f}) | "
+        f"Predicted COM=({px:.2f}, {py:.2f}, {pz:.2f})"
+    )
+    ax.set_xlabel("X")
+    ax.set_ylabel("Y")
+    ax.set_zlabel("Z")
+    ax.set_xlim(coord_ranges["x"][0], coord_ranges["x"][1])
+    ax.set_ylim(coord_ranges["y"][0], coord_ranges["y"][1])
+    ax.set_zlim(coord_ranges["z"][0], coord_ranges["z"][1])
+    ax.legend(loc="upper left", fontsize=8)
+    fig.colorbar(pred_scatter, ax=ax, shrink=0.65, label="Prediction probability")
+    fig.tight_layout()
+
+    out_path = os.path.join(output_dir, f"volume_3d_scatter_{int(i):05d}.png")
+    fig.savefig(out_path, dpi=220)
+    plt.close(fig)
+    return out_path
+
+
+def _safe_numeric_stat(values, operation):
+    values = np.asarray(values, dtype=np.float64)
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        return float("nan")
+    return float(operation(values))
+
+
+def compute_localization_statistics(rows, diameter_label):
+    """Calculate complete localization statistics for one diameter or overall."""
+    count = int(len(rows))
+    diameter_value = (
+        float(diameter_label)
+        if isinstance(diameter_label, (int, float, np.integer, np.floating))
+        else np.nan
+    )
+
+    if count == 0:
+        return {
+            "sphere_diameter_mm": diameter_value,
+            "diameter_label": str(diameter_label),
+            "number_of_sources": 0,
+            "mean_euclidean_distance": np.nan,
+            "std_euclidean_distance": np.nan,
+            "variance_euclidean_distance": np.nan,
+            "rmse_euclidean_distance": np.nan,
+            "p90_euclidean_distance": np.nan,
+            "min_euclidean_distance": np.nan,
+            "max_euclidean_distance": np.nan,
+            "mean_abs_dx": np.nan,
+            "mean_abs_dy": np.nan,
+            "mean_abs_dz": np.nan,
+            "min_selected_events": np.nan,
+            "max_selected_events": np.nan,
+            "mean_selected_events": np.nan,
+            "min_available_events": np.nan,
+            "max_available_events": np.nan,
+            "mean_available_events": np.nan,
+            "overall_3d_ssim": np.nan,
+        }
+
+    euclid = rows["euclidean_distance"].to_numpy(dtype=np.float64)
+    selected = rows["selected_events"].to_numpy(dtype=np.float64)
+    available = rows["available_events"].to_numpy(dtype=np.float64)
+
+    overall_ssim = np.nan
+    if "sample_3d_ssim" in rows.columns:
+        # One scalar is reported for the complete diameter group. Internally it
+        # aggregates the per-sphere 3D SSIM values; no additional SSIM mean/
+        # median/std statistics are written to the evaluation summary.
+        overall_ssim = _safe_numeric_stat(rows["sample_3d_ssim"], np.mean)
+
+    return {
+        "sphere_diameter_mm": diameter_value,
+        "diameter_label": str(diameter_label),
+        "number_of_sources": count,
+        "mean_euclidean_distance": float(np.mean(euclid)),
+        "std_euclidean_distance": float(np.std(euclid, ddof=0)),
+        "variance_euclidean_distance": float(np.var(euclid, ddof=0)),
+        "rmse_euclidean_distance": float(np.sqrt(np.mean(euclid ** 2))),
+        "p90_euclidean_distance": float(np.percentile(euclid, 90)),
+        "min_euclidean_distance": float(np.min(euclid)),
+        "max_euclidean_distance": float(np.max(euclid)),
+        "mean_abs_dx": float(rows["abs_dx"].mean()),
+        "mean_abs_dy": float(rows["abs_dy"].mean()),
+        "mean_abs_dz": float(rows["abs_dz"].mean()),
+        "min_selected_events": int(np.min(selected)),
+        "max_selected_events": int(np.max(selected)),
+        "mean_selected_events": float(np.mean(selected)),
+        "min_available_events": int(np.min(available)),
+        "max_available_events": int(np.max(available)),
+        "mean_available_events": float(np.mean(available)),
+        "overall_3d_ssim": overall_ssim,
+    }
+
+
+def _format_summary_value(value, digits=6):
+    if value is None:
+        return "N/A"
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not np.isfinite(value):
+        return "N/A"
+    return f"{value:.{digits}f}"
+
+
+def write_diameter_evaluation_summary(summary_path, stats, target_sigma=None):
+    if target_sigma is None:
+        target_sigma = TARGET_SPHERE_SIGMA
+    target_sigma = float(target_sigma)
+    with open(summary_path, "w") as f:
+        f.write("=== Diameter-Specific Evaluation Summary ===\n\n")
+        f.write(f"Sphere diameter: {stats['diameter_label']} mm\n")
+        f.write("Target: complete diameter-aware physical 3D sphere\n")
+        f.write(f"Target sphere sigma: {target_sigma:g}\n")
+        f.write("Predicted centre: probability-weighted centre of mass of the 3-D output\n\n")
+        f.write(f"Number of tested sources: {stats['number_of_sources']}\n\n")
+
+        f.write("Centre-localization distance statistics\n")
+        f.write("---------------------------------------\n")
+        f.write(f"Mean Euclidean distance: {_format_summary_value(stats['mean_euclidean_distance'])}\n")
+        f.write(f"Standard deviation: {_format_summary_value(stats['std_euclidean_distance'])}\n")
+        f.write(f"Variance: {_format_summary_value(stats['variance_euclidean_distance'])}\n")
+        f.write(f"RMSE: {_format_summary_value(stats['rmse_euclidean_distance'])}\n")
+        f.write(f"90th percentile distance: {_format_summary_value(stats['p90_euclidean_distance'])}\n")
+        f.write(f"Minimum Euclidean distance: {_format_summary_value(stats['min_euclidean_distance'])}\n")
+        f.write(f"Maximum Euclidean distance: {_format_summary_value(stats['max_euclidean_distance'])}\n\n")
+
+        f.write("Coordinate-wise absolute errors\n")
+        f.write("-------------------------------\n")
+        f.write(f"Mean |dx|: {_format_summary_value(stats['mean_abs_dx'])}\n")
+        f.write(f"Mean |dy|: {_format_summary_value(stats['mean_abs_dy'])}\n")
+        f.write(f"Mean |dz|: {_format_summary_value(stats['mean_abs_dz'])}\n\n")
+
+        f.write("Event-count statistics\n")
+        f.write("----------------------\n")
+        f.write(f"Minimum selected events: {_format_summary_value(stats['min_selected_events'], digits=0)}\n")
+        f.write(f"Maximum selected events: {_format_summary_value(stats['max_selected_events'], digits=0)}\n")
+        f.write(f"Mean selected events: {_format_summary_value(stats['mean_selected_events'])}\n")
+        f.write(f"Minimum available events: {_format_summary_value(stats['min_available_events'], digits=0)}\n")
+        f.write(f"Maximum available events: {_format_summary_value(stats['max_available_events'], digits=0)}\n")
+        f.write(f"Mean available events: {_format_summary_value(stats['mean_available_events'])}\n")
+
+        if np.isfinite(float(stats.get("overall_3d_ssim", np.nan))):
+            value = float(stats["overall_3d_ssim"])
+            f.write(
+                f"\nOverall 3D SSIM: {value:.6f} ({100.0 * value:.2f}%)\n"
+            )
+
+
+def save_localization_performance_by_diameter(statistics_df, summary_dir):
+    """Save CSV/TXT summaries and a bar-line chart with the statistics table."""
+    os.makedirs(summary_dir, exist_ok=True)
+
+    csv_path = os.path.join(
+        summary_dir,
+        "localization_performance_by_sphere_diameter.csv",
+    )
+    complete_csv_path = os.path.join(
+        summary_dir,
+        "diameter_statistics_complete.csv",
+    )
+    statistics_df.to_csv(csv_path, index=False)
+    statistics_df.to_csv(complete_csv_path, index=False)
+
+    diameter_rows = statistics_df[statistics_df["diameter_label"] != "Overall"].copy()
+    labels = [f"{float(x):g} mm" for x in diameter_rows["sphere_diameter_mm"]]
+    counts = diameter_rows["number_of_sources"].to_numpy(dtype=np.float64)
+    means = diameter_rows["mean_euclidean_distance"].to_numpy(dtype=np.float64)
+    x = np.arange(len(labels))
+
+    fig = plt.figure(figsize=(16, 10))
+    ax = fig.add_axes([0.08, 0.43, 0.82, 0.46])
+    ax2 = ax.twinx()
+
+    bars = ax.bar(
+        x,
+        counts,
+        width=0.55,
+        color="#1f77b4",
+        edgecolor="black",
+        linewidth=0.7,
+        label="Number of Sources",
+    )
+    line = ax2.plot(
+        x,
+        means,
+        color="#d62728",
+        marker="o",
+        linewidth=2.5,
+        markersize=7,
+        label="Mean Euclidean Error",
+    )[0]
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_xlabel("Sphere Diameter")
+    ax.set_ylabel("Number of Sources", color="#1f77b4")
+    ax2.set_ylabel("Mean Euclidean Error", color="#d62728")
+    ax.grid(axis="y", linestyle="--", alpha=0.35)
+
+    for bar, count in zip(bars, counts):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height(),
+            f"{int(count)}",
+            ha="center",
+            va="bottom",
+            fontsize=10,
+        )
+
+    finite_means = means[np.isfinite(means)]
+    offset = 0.02 * max(float(np.max(finite_means)) if finite_means.size else 1.0, 1.0)
+    for xi, mean in zip(x, means):
+        if np.isfinite(mean):
+            ax2.text(
+                xi,
+                mean + offset,
+                f"{mean:.2f}",
+                color="#d62728",
+                ha="center",
+                va="bottom",
+                fontsize=10,
+            )
+
+    handles = [bars, line]
+    labels_legend = ["Number of Sources", "Mean Euclidean Error"]
+    ax.legend(handles, labels_legend, loc="upper center", ncol=2)
+
+    fig.suptitle(
+        "Localization Performance vs. Sphere Diameter\n"
+        "(Test Mode – Results Grouped by Sphere Diameter)",
+        fontsize=17,
+        fontweight="bold",
+        y=0.97,
+    )
+
+    table_ax = fig.add_axes([0.025, 0.035, 0.95, 0.29])
+    table_ax.axis("off")
+
+    table_columns = [
+        "Sphere Diameter",
+        "# Sources",
+        "Mean Euclidean Error",
+        "Std Dev",
+        "Mean |dx|",
+        "Mean |dy|",
+        "Mean |dz|",
+    ]
+    table_rows = []
+    for row in statistics_df.itertuples(index=False):
+        label = (
+            "Overall"
+            if row.diameter_label == "Overall"
+            else f"{float(row.sphere_diameter_mm):g} mm"
+        )
+        table_rows.append([
+            label,
+            str(int(row.number_of_sources)),
+            _format_summary_value(row.mean_euclidean_distance, digits=2),
+            _format_summary_value(row.std_euclidean_distance, digits=2),
+            _format_summary_value(row.mean_abs_dx, digits=2),
+            _format_summary_value(row.mean_abs_dy, digits=2),
+            _format_summary_value(row.mean_abs_dz, digits=2),
+        ])
+
+    table = table_ax.table(
+        cellText=table_rows,
+        colLabels=table_columns,
+        cellLoc="center",
+        colLoc="center",
+        loc="center",
+        bbox=[0.0, 0.0, 1.0, 1.0],
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(10)
+    table.scale(1.0, 1.5)
+
+    for (row_idx, col_idx), cell in table.get_celld().items():
+        cell.set_edgecolor("#b7c1ce")
+        if row_idx == 0:
+            cell.set_facecolor("#dce8f5")
+            cell.set_text_props(weight="bold")
+        elif row_idx == len(table_rows):
+            cell.set_facecolor("#eef3f8")
+            cell.set_text_props(weight="bold")
+        elif row_idx % 2 == 0:
+            cell.set_facecolor("#f7f9fc")
+
+    png_path = os.path.join(
+        summary_dir,
+        "localization_performance_by_sphere_diameter.png",
+    )
+    fig.savefig(png_path, dpi=250, bbox_inches="tight")
+    plt.close(fig)
+
+    overall = statistics_df[statistics_df["diameter_label"] == "Overall"].iloc[0]
+    txt_path = os.path.join(summary_dir, "evaluation_summary_all_diameters.txt")
+    with open(txt_path, "w") as f:
+        f.write("=== Evaluation Summary: All Configured Sphere Diameters ===\n\n")
+        f.write(
+            "Observed diameters in this test set: "
+            f"{', '.join(f'{float(d):g} mm' for d in diameter_rows['sphere_diameter_mm'])}\n\n"
+        )
+        for row in statistics_df.itertuples(index=False):
+            label = (
+                "Overall"
+                if row.diameter_label == "Overall"
+                else f"Diameter {float(row.sphere_diameter_mm):g} mm"
+            )
+            f.write(f"{label}\n")
+            f.write("-" * len(label) + "\n")
+            f.write(f"Number of sources: {int(row.number_of_sources)}\n")
+            f.write(
+                "Mean Euclidean distance: "
+                f"{_format_summary_value(row.mean_euclidean_distance)}\n"
+            )
+            f.write(
+                "Standard deviation: "
+                f"{_format_summary_value(row.std_euclidean_distance)}\n"
+            )
+            f.write(
+                "RMSE: "
+                f"{_format_summary_value(row.rmse_euclidean_distance)}\n"
+            )
+            f.write(
+                "90th percentile: "
+                f"{_format_summary_value(row.p90_euclidean_distance)}\n"
+            )
+            f.write(f"Mean |dx|: {_format_summary_value(row.mean_abs_dx)}\n")
+            f.write(f"Mean |dy|: {_format_summary_value(row.mean_abs_dy)}\n")
+            f.write(f"Mean |dz|: {_format_summary_value(row.mean_abs_dz)}\n")
+            if np.isfinite(float(getattr(row, "overall_3d_ssim", np.nan))):
+                value = float(row.overall_3d_ssim)
+                f.write(f"Overall 3D SSIM: {value:.6f} ({100.0 * value:.2f}%)\n")
+            f.write("\n")
+
+    print("Saved diameter performance figure:", png_path)
+    print("Saved diameter statistics CSV:", csv_path)
+    print("Saved all-diameter summary:", txt_path)
+    return png_path, csv_path, txt_path
+
+
+def save_diameter_grouped_results(
+    true_coords,
+    true_source_points,
+    pred_volumes,
+    test_event_manifest,
+    pred_debug_df,
+    coord_ranges=None,
+    target_sigma=None,
+):
+    """
+    Save two diameter-grouped visualization trees from ONE raw model output.
+
+    gaussian_blur/
+        Gaussian GT representation matching the artifact training sigma,
+        compared with the RAW prediction. No extra prediction blur is applied.
+
+    without_gaussian_blur/
+        Hard physical GT representation (sigma=0), compared with the SAME RAW
+        prediction. This branch is visualization-only.
+
+    All numerical evaluation is calculated once from the raw prediction and
+    the artifact-consistent Gaussian GT used during training.
+    """
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+    if target_sigma is None:
+        target_sigma = TARGET_SPHERE_SIGMA
+    target_sigma = float(target_sigma)
+
+    n = len(true_coords)
+    if len(true_source_points) != n or len(pred_volumes) != n:
+        raise ValueError("Ground-truth arrays and prediction arrays must match")
+    if len(test_event_manifest) != n or len(pred_debug_df) != n:
+        raise ValueError("Manifest/debug-table lengths do not match predictions")
+
+    gaussian_root = os.path.join(output_folder, GAUSSIAN_RESULTS_FOLDER_NAME)
+    no_gaussian_root = os.path.join(output_folder, NO_GAUSSIAN_RESULTS_FOLDER_NAME)
+    summary_root = os.path.join(
+        output_folder,
+        DIAMETER_PERFORMANCE_SUMMARY_FOLDER_NAME,
+    )
+    os.makedirs(gaussian_root, exist_ok=True)
+    os.makedirs(no_gaussian_root, exist_ok=True)
+    os.makedirs(summary_root, exist_ok=True)
+
+    gaussian_prediction_display_sigma = 0.0
+    no_gaussian_prediction_display_sigma = 0.0
+
+    diameters = test_event_manifest["sphere_diameter"].to_numpy(dtype=np.float64)
+    statistics_rows = []
+    manifest_rows = []
+    first_gaussian_heatmap = None
+    first_no_gaussian_heatmap = None
+
+    print("\nSaving diameter-grouped dual heatmap visualization trees...")
+    print("Gaussian-target heatmap root:", gaussian_root)
+    print("Hard-target heatmap root    :", no_gaussian_root)
+    print("Training/GT artifact sigma  :", target_sigma)
+    print("Prediction display sigma    : 0.0 in BOTH branches (raw prediction)")
+    print("Observed diameters          :", sorted(np.unique(diameters).tolist()))
+
+    for diameter in sorted(np.unique(diameters).tolist()):
+        diameter = float(diameter)
+        indices = np.flatnonzero(
+            np.isclose(diameters, diameter, rtol=0.0, atol=DIAMETER_MATCH_ATOL)
+        )
+        folder_name = diameter_folder_name(diameter)
+
+        gaussian_diameter_dir = os.path.join(gaussian_root, folder_name)
+        no_gaussian_diameter_dir = os.path.join(no_gaussian_root, folder_name)
+        gaussian_heatmap_dir = os.path.join(gaussian_diameter_dir, "heatmaps")
+        no_gaussian_heatmap_dir = os.path.join(no_gaussian_diameter_dir, "heatmaps")
+        scatter_dir = os.path.join(gaussian_diameter_dir, "three_dimensional_views")
+
+        os.makedirs(gaussian_heatmap_dir, exist_ok=True)
+        os.makedirs(no_gaussian_heatmap_dir, exist_ok=True)
+        os.makedirs(scatter_dir, exist_ok=True)
+
+        diameter_rows = pred_debug_df.iloc[indices].copy()
+        stats = compute_localization_statistics(diameter_rows, diameter)
+        statistics_rows.append(stats)
+
+        for diameter_dir, branch_label, gt_display_sigma in [
+            (gaussian_diameter_dir, "gaussian_training_target_raw_prediction", target_sigma),
+            (no_gaussian_diameter_dir, "hard_physical_target_raw_prediction", 0.0),
+        ]:
+            diameter_rows.to_csv(
+                os.path.join(diameter_dir, f"predictions_{folder_name}.csv"),
+                index=False,
+            )
+            pd.DataFrame([stats]).to_csv(
+                os.path.join(diameter_dir, f"evaluation_statistics_{folder_name}.csv"),
+                index=False,
+            )
+            write_diameter_evaluation_summary(
+                os.path.join(diameter_dir, f"evaluation_summary_{folder_name}.txt"),
+                stats,
+                target_sigma=target_sigma,
+            )
+
+            with open(os.path.join(diameter_dir, "folder_info.txt"), "w") as f:
+                f.write(f"Visualization branch: {branch_label}\n")
+                f.write(f"Sphere diameter: {diameter:g} mm\n")
+                f.write(f"Number of test spheres: {len(indices)}\n")
+                f.write("Target: complete diameter-aware physical 3D sphere\n")
+                f.write(f"Training target sigma: {target_sigma:g}\n")
+                f.write(f"GT display sigma: {gt_display_sigma:g}\n")
+                f.write("Prediction heatmap display sigma: 0\n")
+                f.write("Prediction used for display, COM and metrics: raw model output\n")
+                f.write("No additional Gaussian filter is applied to the prediction.\n")
+                f.write("Numerical metrics use the artifact-consistent training GT and raw prediction.\n")
+
+        heatmap_indices = indices[:MAX_PROJECTION_PNG_SAMPLES_PER_DIAMETER]
+        scatter_indices = indices[:MAX_3D_SCATTER_PNG_SAMPLES_PER_DIAMETER]
+        scatter_paths = {}
+
+        print(
+            f"  Diameter {diameter:g} mm: {len(indices)} sources; "
+            f"saving {len(heatmap_indices)} Gaussian-target/hard-target raw-prediction pairs and "
+            f"{len(scatter_indices)} shared 3-D views"
+        )
+
+        for sample_index in heatmap_indices:
+            sphere_id = int(test_event_manifest.iloc[sample_index]["sphere_id"])
+
+            gaussian_path = save_volume_comparison(
+                sample_index,
+                true_coords[sample_index],
+                true_source_points[sample_index],
+                pred_volumes[sample_index],
+                coord_ranges=coord_ranges,
+                output_dir=gaussian_heatmap_dir,
+                sphere_id=sphere_id,
+                sphere_diameter=diameter,
+                target_sigma=target_sigma,
+                training_target_sigma=target_sigma,
+                prediction_visualization_sigma=gaussian_prediction_display_sigma,
+                visualization_label="Gaussian training target vs RAW prediction",
+            )
+
+            no_gaussian_path = save_volume_comparison(
+                sample_index,
+                true_coords[sample_index],
+                true_source_points[sample_index],
+                pred_volumes[sample_index],
+                coord_ranges=coord_ranges,
+                output_dir=no_gaussian_heatmap_dir,
+                sphere_id=sphere_id,
+                sphere_diameter=diameter,
+                target_sigma=0.0,
+                training_target_sigma=target_sigma,
+                prediction_visualization_sigma=no_gaussian_prediction_display_sigma,
+                visualization_label="Hard physical GT vs RAW prediction",
+            )
+
+            if first_gaussian_heatmap is None:
+                first_gaussian_heatmap = gaussian_path
+            if first_no_gaussian_heatmap is None:
+                first_no_gaussian_heatmap = no_gaussian_path
+
+            manifest_rows.append({
+                "sample_index": int(sample_index),
+                "sphere_id": sphere_id,
+                "sphere_diameter": diameter,
+                "training_target_sigma": target_sigma,
+                "gaussian_branch_gt_display_sigma": target_sigma,
+                "no_gaussian_branch_gt_display_sigma": 0.0,
+                "prediction_display_sigma_both_branches": 0.0,
+                "gaussian_heatmap": os.path.relpath(gaussian_path, output_folder),
+                "no_gaussian_heatmap": os.path.relpath(no_gaussian_path, output_folder),
+                "shared_physical_sphere_3d_view": "",
+            })
+
+        for sample_index in scatter_indices:
+            scatter_path = save_volume_3d_scatter(
+                sample_index,
+                true_coords[sample_index],
+                true_source_points[sample_index],
+                pred_volumes[sample_index],
+                sphere_diameter=diameter,
+                coord_ranges=coord_ranges,
+                output_dir=scatter_dir,
+            )
+            if scatter_path is not None:
+                scatter_paths[int(sample_index)] = scatter_path
+
+        for row in manifest_rows:
+            if (
+                np.isclose(row["sphere_diameter"], diameter, rtol=0.0, atol=DIAMETER_MATCH_ATOL)
+                and row["sample_index"] in scatter_paths
+            ):
+                row["shared_physical_sphere_3d_view"] = os.path.relpath(
+                    scatter_paths[row["sample_index"]],
+                    output_folder,
+                )
+
+    overall_stats = compute_localization_statistics(pred_debug_df, "Overall")
+    statistics_rows.append(overall_stats)
+    statistics_df = pd.DataFrame(statistics_rows)
+
+    manifest_path = os.path.join(output_folder, "diameter_heatmap_manifest.csv")
+    pd.DataFrame(manifest_rows).to_csv(manifest_path, index=False)
+
+    performance_png, performance_csv, performance_txt = (
+        save_localization_performance_by_diameter(statistics_df, summary_root)
+    )
+
+    print("Saved diameter heatmap manifest:", manifest_path)
+    return {
+        "first_gaussian_heatmap": first_gaussian_heatmap,
+        "first_no_gaussian_heatmap": first_no_gaussian_heatmap,
+        "statistics_df": statistics_df,
+        "manifest_path": manifest_path,
+        "performance_png": performance_png,
+        "performance_csv": performance_csv,
+        "performance_txt": performance_txt,
+    }
+
+def crop_around_gt_support(gt_img, pred_img, margin=3):
+    """Crop around every occupied GT voxel, with a small physical margin."""
+    gt_img = np.asarray(gt_img)
+    pred_img = np.asarray(pred_img)
+    occupied = np.argwhere(gt_img > 0)
+    if occupied.size == 0:
+        return gt_img, pred_img
+
+    lower = np.maximum(occupied.min(axis=0) - int(margin), 0)
+    upper = np.minimum(occupied.max(axis=0) + int(margin) + 1, gt_img.shape)
+    z0, y0, x0 = lower
+    z1, y1, x1 = upper
+    return (
+        gt_img[z0:z1, y0:y1, x0:x1],
+        pred_img[z0:z1, y0:y1, x0:x1],
+    )
+
+
+# =========================================================
+# 3D TARGETS: COMPLETE PHYSICAL SPHERE
+# =========================================================
+def make_physical_sphere_volume(
+    center_xyz,
+    sphere_diameter,
+    bins=50,
+    sigma=0.0,
+    normalize="sum",
+    coord_ranges=None,
+):
+    """
+    Construct the complete diameter-aware physical sphere on the 3D output
+    grid. Every voxel whose physical coordinate lies inside the sphere is part
+    of the target, regardless of whether a finite simulated event happened to
+    land in that voxel.
+
+    sigma = 0.0:
+        exact hard sphere; no Gaussian smoothing.
+    sigma > 0.0:
+        optional smoothing of the already-constructed sphere boundary.
+
+    The final volume is normalized to sum to 1 for compatibility with the
+    unchanged SpatialSoftmax3DLayer and JSD-based loss.
+    """
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    center = np.asarray(center_xyz, dtype=np.float64).reshape(-1)
+    if center.size != 3 or not np.all(np.isfinite(center)):
+        raise ValueError(
+            "center_xyz must contain three finite physical coordinates "
+            f"[x, y, z], received {center_xyz!r}"
+        )
+
+    diameter = float(sphere_diameter)
+    if not np.isfinite(diameter) or diameter <= 0.0:
+        raise ValueError(
+            f"sphere_diameter must be a positive finite value, got {sphere_diameter}"
+        )
+    radius = diameter / 2.0
+
+    x_values = np.linspace(
+        coord_ranges["x"][0], coord_ranges["x"][1], bins, dtype=np.float64
+    )
+    y_values = np.linspace(
+        coord_ranges["y"][0], coord_ranges["y"][1], bins, dtype=np.float64
+    )
+    z_values = np.linspace(
+        coord_ranges["z"][0], coord_ranges["z"][1], bins, dtype=np.float64
+    )
+
+    # Shape is [z, y, x], matching the existing model output convention.
+    Z, Y, X = np.meshgrid(z_values, y_values, x_values, indexing="ij")
+    cx, cy, cz = center
+    distance_squared = (X - cx) ** 2 + (Y - cy) ** 2 + (Z - cz) ** 2
+
+    volume = (distance_squared <= (radius ** 2)).astype(np.float32)
+
+    # A very small sphere near/between voxel centres must still have at least
+    # one occupied target voxel. This fallback preserves the physical centre.
+    if not np.any(volume):
+        ix = coord_to_idx_axis(cx, "x", bins=bins, coord_ranges=coord_ranges)
+        iy = coord_to_idx_axis(cy, "y", bins=bins, coord_ranges=coord_ranges)
+        iz = coord_to_idx_axis(cz, "z", bins=bins, coord_ranges=coord_ranges)
+        volume[iz, iy, ix] = 1.0
+
+    sigma = float(sigma)
+    if sigma < 0.0:
+        raise ValueError("TARGET_SPHERE_SIGMA / sigma cannot be negative")
+    if sigma > 0.0:
+        volume = gaussian_filter(volume, sigma=sigma).astype(np.float32)
+
+    if normalize == "sum":
+        total = float(volume.sum())
+        if total <= 0.0 or not np.isfinite(total):
+            raise RuntimeError("Physical-sphere target has an invalid total mass")
+        volume /= total
+    elif normalize == "max":
+        maximum = float(volume.max())
+        if maximum > 0.0:
+            volume /= maximum
+    elif normalize is not None:
+        raise ValueError("normalize must be 'sum', 'max', or None")
+
+    return volume.astype(np.float32)
+
+
+def batch_make_physical_sphere_volumes_5d(
+    sphere_records,
+    bins=50,
+    sigma=0.0,
+    coord_ranges=None,
+):
+    """Build normalized 5D targets from (sphere_id, cx, cy, cz, diameter)."""
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+
+    volumes = []
+    for sphere in sphere_records:
+        sphere_id, cx, cy, cz, diameter = normalize_sphere_record(sphere)
+        volumes.append(
+            make_physical_sphere_volume(
+                [cx, cy, cz],
+                diameter,
+                bins=bins,
+                sigma=sigma,
+                normalize="sum",
+                coord_ranges=coord_ranges,
+            )
+        )
+
+    volumes = np.asarray(volumes, dtype=np.float32)[..., np.newaxis]
+    sums = volumes.reshape((volumes.shape[0], -1)).sum(axis=1)
+    if not np.allclose(sums, 1.0, rtol=0.0, atol=1e-5):
+        raise RuntimeError("At least one physical-sphere target is not normalized")
+
+    return volumes.astype(np.float32)
+
+# =========================================================
+# LOSSES & METRICS 3D
+# =========================================================
+def spatial_kld_3d(y_true, y_pred):
+    yt = tf.reshape(y_true, (-1, 50 * 50 * 50))
+    yp = tf.reshape(y_pred, (-1, 50 * 50 * 50))
+    return tf.keras.losses.KLDivergence()(yt, yp)
+
+
+def spatial_jsd_3d(y_true, y_pred, eps=1e-7):
+    yt = tf.reshape(y_true, (-1, 50 * 50 * 50))
+    yp = tf.reshape(y_pred, (-1, 50 * 50 * 50))
+
+    yt = yt / tf.maximum(
+        tf.reduce_sum(yt, axis=-1, keepdims=True),
+        tf.cast(eps, yt.dtype),
+    )
+    yp = yp / tf.maximum(
+        tf.reduce_sum(yp, axis=-1, keepdims=True),
+        tf.cast(eps, yp.dtype),
+    )
+    midpoint = 0.5 * (yt + yp)
+
+    kl_true_mid = tf.reduce_sum(
+        tf.where(
+            yt > 0.0,
+            yt * tf.math.log((yt + eps) / (midpoint + eps)),
+            tf.zeros_like(yt),
+        ),
+        axis=-1,
+    )
+    kl_pred_mid = tf.reduce_sum(
+        tf.where(
+            yp > 0.0,
+            yp * tf.math.log((yp + eps) / (midpoint + eps)),
+            tf.zeros_like(yp),
+        ),
+        axis=-1,
+    )
+    return tf.reduce_mean(0.5 * (kl_true_mid + kl_pred_mid))
+
+
+def _sum_projection_tensors(t):
+    # t: [B, Z, Y, X, 1]
+    proj_xy = tf.reduce_sum(t, axis=1)  # [B, Y, X, 1]
+    proj_xz = tf.reduce_sum(t, axis=2)  # [B, Z, X, 1]
+    proj_yz = tf.reduce_sum(t, axis=3)  # [B, Z, Y, 1]
+
+    def normalize_projection(projection):
+        maximum = tf.reduce_max(projection, axis=[1, 2, 3], keepdims=True)
+        return projection / tf.maximum(maximum, tf.constant(1e-8, projection.dtype))
+
+    return (
+        normalize_projection(proj_xy),
+        normalize_projection(proj_xz),
+        normalize_projection(proj_yz),
+    )
+
+
+def projection_ssim_loss(y_true, y_pred, max_val=1.0):
+    true_xy, true_xz, true_yz = _sum_projection_tensors(y_true)
+    pred_xy, pred_xz, pred_yz = _sum_projection_tensors(y_pred)
+
+    ssim_xy = tf.image.ssim(true_xy, pred_xy, max_val=max_val)
+    ssim_xz = tf.image.ssim(true_xz, pred_xz, max_val=max_val)
+    ssim_yz = tf.image.ssim(true_yz, pred_yz, max_val=max_val)
+
+    ssim_mean = (
+        tf.reduce_mean(ssim_xy)
+        + tf.reduce_mean(ssim_xz)
+        + tf.reduce_mean(ssim_yz)
+    ) / 3.0
+    return 1.0 - ssim_mean
+
+
+def make_jsd_projection_ssim_loss(
+    jsd_weight=1.0,
+    ssim_weight=0.2,
+    max_val=1.0,
+):
+    # Retained for backward compatibility with older saved artifacts.
+    def loss(y_true, y_pred):
+        jsd = spatial_jsd_3d(y_true, y_pred)
+        ssim_l = projection_ssim_loss(y_true, y_pred, max_val=max_val)
+        return jsd_weight * jsd + ssim_weight * ssim_l
+    return loss
+
+
+def _normalize_probability_volume_tensor(t, eps=1e-8):
+    """Normalize a [B,Z,Y,X,1] non-negative tensor to unit mass per sample."""
+    t = tf.cast(t, tf.float32)
+    t = tf.maximum(t, 0.0)
+    total = tf.reduce_sum(t, axis=[1, 2, 3, 4], keepdims=True)
+    return t / tf.maximum(total, tf.cast(eps, t.dtype))
+
+
+def _axis_marginal_probabilities(t):
+    """
+    Return normalized X/Y/Z marginal probability profiles from a 3-D volume.
+
+    Input layout: [B, Z, Y, X, 1]
+    Outputs: px, py, pz, each with shape [B, 50].
+
+    This operation is inexpensive: it only reduces the existing volume and
+    performs the shape comparison on 3 x 50 values per sample.
+    """
+    p = _normalize_probability_volume_tensor(t)
+
+    px = tf.reduce_sum(p, axis=[1, 2, 4])  # [B, X]
+    py = tf.reduce_sum(p, axis=[1, 3, 4])  # [B, Y]
+    pz = tf.reduce_sum(p, axis=[2, 3, 4])  # [B, Z]
+
+    # Numerical guard: each marginal should sum to one, but normalize again
+    # after reductions to avoid tiny floating-point drift.
+    eps = tf.constant(1e-8, tf.float32)
+    px = px / tf.maximum(tf.reduce_sum(px, axis=1, keepdims=True), eps)
+    py = py / tf.maximum(tf.reduce_sum(py, axis=1, keepdims=True), eps)
+    pz = pz / tf.maximum(tf.reduce_sum(pz, axis=1, keepdims=True), eps)
+    return px, py, pz
+
+
+def marginal_cdf_shape_loss_3d(y_true, y_pred):
+    """
+    Shape-agnostic marginal-CDF loss.
+
+    For each 3-D heatmap, collapse the volume into its X, Y and Z probability
+    profiles, convert those profiles into cumulative distributions, and match
+    the complete CDFs rather than only one width statistic.
+
+    This directly penalizes a prediction that is systematically too broad or
+    too narrow while remaining compatible with future irregular shapes. No
+    sphere diameter, radius, circular boundary or radial symmetry is assumed.
+    """
+    true_px, true_py, true_pz = _axis_marginal_probabilities(y_true)
+    pred_px, pred_py, pred_pz = _axis_marginal_probabilities(y_pred)
+
+    true_cdf_x = tf.cumsum(true_px, axis=1)
+    true_cdf_y = tf.cumsum(true_py, axis=1)
+    true_cdf_z = tf.cumsum(true_pz, axis=1)
+
+    pred_cdf_x = tf.cumsum(pred_px, axis=1)
+    pred_cdf_y = tf.cumsum(pred_py, axis=1)
+    pred_cdf_z = tf.cumsum(pred_pz, axis=1)
+
+    # Mean absolute CDF discrepancy per axis, then average over axes/samples.
+    loss_x = tf.reduce_mean(tf.abs(pred_cdf_x - true_cdf_x), axis=1)
+    loss_y = tf.reduce_mean(tf.abs(pred_cdf_y - true_cdf_y), axis=1)
+    loss_z = tf.reduce_mean(tf.abs(pred_cdf_z - true_cdf_z), axis=1)
+
+    return tf.reduce_mean((loss_x + loss_y + loss_z) / 3.0)
+
+
+def _spatial_standard_deviations_mm(t):
+    """
+    Return probability-weighted spatial standard deviations (sx, sy, sz) in
+    physical millimetres. This is a lightweight secondary global-width signal.
+    """
+    px, py, pz = _axis_marginal_probabilities(t)
+
+    x = tf.linspace(
+        tf.cast(COORD_RANGES["x"][0], tf.float32),
+        tf.cast(COORD_RANGES["x"][1], tf.float32),
+        50,
+    )[tf.newaxis, :]
+    y = tf.linspace(
+        tf.cast(COORD_RANGES["y"][0], tf.float32),
+        tf.cast(COORD_RANGES["y"][1], tf.float32),
+        50,
+    )[tf.newaxis, :]
+    z = tf.linspace(
+        tf.cast(COORD_RANGES["z"][0], tf.float32),
+        tf.cast(COORD_RANGES["z"][1], tf.float32),
+        50,
+    )[tf.newaxis, :]
+
+    mx = tf.reduce_sum(px * x, axis=1, keepdims=True)
+    my = tf.reduce_sum(py * y, axis=1, keepdims=True)
+    mz = tf.reduce_sum(pz * z, axis=1, keepdims=True)
+
+    vx = tf.reduce_sum(px * tf.square(x - mx), axis=1)
+    vy = tf.reduce_sum(py * tf.square(y - my), axis=1)
+    vz = tf.reduce_sum(pz * tf.square(z - mz), axis=1)
+
+    eps = tf.constant(1e-8, tf.float32)
+    sx = tf.sqrt(tf.maximum(vx, eps))
+    sy = tf.sqrt(tf.maximum(vy, eps))
+    sz = tf.sqrt(tf.maximum(vz, eps))
+    return sx, sy, sz
+
+
+def spatial_extent_loss_3d(y_true, y_pred):
+    """
+    Secondary global spread loss. It compares physical X/Y/Z standard
+    deviations but does not use diameter as a target.
+
+    The primary size/shape supervision is marginal_cdf_shape_loss_3d(); this
+    term only stabilizes the overall spatial extent.
+    """
+    true_sx, true_sy, true_sz = _spatial_standard_deviations_mm(y_true)
+    pred_sx, pred_sy, pred_sz = _spatial_standard_deviations_mm(y_pred)
+
+    span_x = tf.cast(COORD_RANGES["x"][1] - COORD_RANGES["x"][0], tf.float32)
+    span_y = tf.cast(COORD_RANGES["y"][1] - COORD_RANGES["y"][0], tf.float32)
+    span_z = tf.cast(COORD_RANGES["z"][1] - COORD_RANGES["z"][0], tf.float32)
+
+    ex = tf.abs(pred_sx - true_sx) / tf.maximum(span_x, 1e-8)
+    ey = tf.abs(pred_sy - true_sy) / tf.maximum(span_y, 1e-8)
+    ez = tf.abs(pred_sz - true_sz) / tf.maximum(span_z, 1e-8)
+    return tf.reduce_mean((ex + ey + ez) / 3.0)
+
+
+def mean_marginal_cdf_error_metric(y_true, y_pred):
+    """Training metric: mean absolute marginal-CDF mismatch (lower is better)."""
+    return marginal_cdf_shape_loss_3d(y_true, y_pred)
+
+
+def mean_spatial_extent_error_mm_metric(y_true, y_pred):
+    """Training metric: mean absolute X/Y/Z std-deviation error in mm."""
+    true_sx, true_sy, true_sz = _spatial_standard_deviations_mm(y_true)
+    pred_sx, pred_sy, pred_sz = _spatial_standard_deviations_mm(y_pred)
+    per_sample = (
+        tf.abs(pred_sx - true_sx)
+        + tf.abs(pred_sy - true_sy)
+        + tf.abs(pred_sz - true_sz)
+    ) / 3.0
+    return tf.reduce_mean(per_sample)
+
+
+@register_keras_serializable(package="Custom")
+class LightweightCDFExtentLoss(tf.keras.losses.Loss):
+    """
+    Original probability/localization objective plus two inexpensive,
+    shape-agnostic spatial-distribution constraints.
+    """
+
+    def __init__(
+        self,
+        jsd_weight=1.0,
+        ssim_weight=0.2,
+        cdf_weight=1.0,
+        extent_weight=0.5,
+        ssim_max_val=1.0,
+        name="lightweight_cdf_extent_loss",
+        **kwargs,
+    ):
+        super().__init__(name=name, **kwargs)
+        self.jsd_weight = float(jsd_weight)
+        self.ssim_weight = float(ssim_weight)
+        self.cdf_weight = float(cdf_weight)
+        self.extent_weight = float(extent_weight)
+        self.ssim_max_val = float(ssim_max_val)
+
+    def call(self, y_true, y_pred):
+        jsd = spatial_jsd_3d(y_true, y_pred)
+        ssim_l = projection_ssim_loss(
+            y_true,
+            y_pred,
+            max_val=self.ssim_max_val,
+        )
+        cdf_l = marginal_cdf_shape_loss_3d(y_true, y_pred)
+        extent_l = spatial_extent_loss_3d(y_true, y_pred)
+
+        return (
+            self.jsd_weight * jsd
+            + self.ssim_weight * ssim_l
+            + self.cdf_weight * cdf_l
+            + self.extent_weight * extent_l
+        )
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({
+            "jsd_weight": self.jsd_weight,
+            "ssim_weight": self.ssim_weight,
+            "cdf_weight": self.cdf_weight,
+            "extent_weight": self.extent_weight,
+            "ssim_max_val": self.ssim_max_val,
+        })
+        return config
+
+
+def mean_projection_ssim_metric(y_true, y_pred):
+    true_xy, true_xz, true_yz = _sum_projection_tensors(y_true)
+    pred_xy, pred_xz, pred_yz = _sum_projection_tensors(y_pred)
+
+    ssim_xy = tf.reduce_mean(tf.image.ssim(true_xy, pred_xy, max_val=1.0))
+    ssim_xz = tf.reduce_mean(tf.image.ssim(true_xz, pred_xz, max_val=1.0))
+    ssim_yz = tf.reduce_mean(tf.image.ssim(true_yz, pred_yz, max_val=1.0))
+    return (ssim_xy + ssim_xz + ssim_yz) / 3.0
+
+
+# =========================================================
+# SERIALIZABLE CUSTOM LAYERS
+# =========================================================
+@register_keras_serializable(package="Custom")
+class MaskedEventStatisticsLayer(layers.Layer):
+    """Masked mean/std/max pooling over learned event embeddings.
+
+    Inputs:
+        [features, event_mask]
+        features:   [batch, events, channels]
+        event_mask: [batch, events] boolean
+
+    Output:
+        concatenated [mean, std, max] with shape [batch, 3 * channels].
+
+    This layer is permutation-invariant over events and adds only lightweight
+    set-level information alongside the existing BiLSTM representation.
+    """
+
+    def __init__(self, epsilon=1e-6, **kwargs):
+        super().__init__(**kwargs)
+        self.epsilon = float(epsilon)
+
+    def call(self, inputs):
+        features, event_mask = inputs
+        features = tf.cast(features, tf.float32)
+        event_mask = tf.cast(event_mask, tf.bool)
+
+        mask = tf.cast(event_mask, features.dtype)[..., tf.newaxis]
+        count = tf.reduce_sum(mask, axis=1)
+        safe_count = tf.maximum(count, tf.ones_like(count))
+
+        mean = tf.reduce_sum(features * mask, axis=1) / safe_count
+
+        centered = features - mean[:, tf.newaxis, :]
+        variance = tf.reduce_sum(tf.square(centered) * mask, axis=1) / safe_count
+        std = tf.sqrt(tf.maximum(variance, tf.cast(self.epsilon, features.dtype)))
+
+        very_negative = tf.cast(-1e9, features.dtype)
+        masked_for_max = tf.where(
+            event_mask[..., tf.newaxis],
+            features,
+            very_negative,
+        )
+        maximum = tf.reduce_max(masked_for_max, axis=1)
+        has_valid = tf.reduce_any(event_mask, axis=1, keepdims=True)
+        maximum = tf.where(has_valid, maximum, tf.zeros_like(maximum))
+
+        return tf.concat([mean, std, maximum], axis=-1)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"epsilon": self.epsilon})
+        return config
+
+
+@register_keras_serializable(package="Custom")
+class TemperatureScalingLayer(layers.Layer):
+    def __init__(self, temperature=1.0, **kwargs):
+        super().__init__(**kwargs)
+        self.temperature = float(temperature)
+
+    def call(self, inputs):
+        return tf.cast(inputs, tf.float32) / tf.cast(self.temperature, tf.float32)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"temperature": self.temperature})
+        return config
+
+
+@register_keras_serializable(package="Custom")
+class SpatialSoftmax3DLayer(layers.Layer):
+    def __init__(self, bins=50, **kwargs):
+        super().__init__(**kwargs)
+        self.bins = int(bins)
+
+    def call(self, inputs):
+        x = tf.reshape(inputs, (-1, self.bins * self.bins * self.bins))
+        x = tf.nn.softmax(x, axis=-1)
+        return tf.reshape(x, (-1, self.bins, self.bins, self.bins, 1))
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"bins": self.bins})
+        return config
+
+
+@register_keras_serializable(package="Custom")
+class TVRegularization3DLayer(layers.Layer):
+    def __init__(self, tv_lambda=0.0, **kwargs):
+        super().__init__(**kwargs)
+        self.tv_lambda = float(tv_lambda)
+
+    def call(self, inputs):
+        if self.tv_lambda > 0.0:
+            dz = tf.abs(inputs[:, 1:, :, :, :] - inputs[:, :-1, :, :, :])
+            dy = tf.abs(inputs[:, :, 1:, :, :] - inputs[:, :, :-1, :, :])
+            dx = tf.abs(inputs[:, :, :, 1:, :] - inputs[:, :, :, :-1, :])
+            tv_value = tf.reduce_mean(dz) + tf.reduce_mean(dy) + tf.reduce_mean(dx)
+            self.add_loss(self.tv_lambda * tv_value)
+        return inputs
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"tv_lambda": self.tv_lambda})
+        return config
+
+
+# =========================================================
+# MODEL 3D volume output
+# =========================================================
+def create_volume_model(
+    input_shape=(None, 1, 8),
+    lr=1e-3,
+    temperature=1.0,
+    tv_lambda=0.0,
+    jsd_weight=JSD_LOSS_WEIGHT,
+    ssim_weight=PROJECTION_SSIM_LOSS_WEIGHT,
+    cdf_weight=MARGINAL_CDF_LOSS_WEIGHT,
+    extent_weight=EXTENT_LOSS_WEIGHT,
+    ssim_max_val=1.0,
+):
+    inputs = layers.Input(shape=input_shape)
+
+    event_mask = layers.Lambda(
+        lambda t: tf.logical_not(tf.reduce_all(tf.equal(t, PAD_VALUE), axis=[2, 3])),
+        output_shape=(None,),
+        name="event_mask",
+    )(inputs)
+
+    x = layers.TimeDistributed(layers.Flatten(), name="event_flatten")(inputs)
+
+    x = layers.Dense(64, activation="relu", name="event_dense_64")(x)
+    x = layers.Dense(128, activation="relu", name="event_dense_128")(x)
+    event_embeddings = layers.Dense(256, activation="relu", name="event_dense_256")(x)
+    event_embeddings = layers.Dropout(0.10, name="event_embedding_dropout")(event_embeddings)
+
+    # Existing sequential representation: retained because it already gives
+    # strong localization performance.
+    lstm_features = layers.Bidirectional(
+        layers.LSTM(128, return_sequences=True),
+        name="bilstm_128",
+    )(event_embeddings, mask=event_mask)
+    lstm_features = layers.Bidirectional(
+        layers.LSTM(64),
+        name="bilstm_64",
+    )(lstm_features, mask=event_mask)
+
+    # New lightweight set-level representation. A small learned projection is
+    # used so mean/std/max pooling adds very little compute compared with the
+    # 3-D decoder while explicitly preserving population-spread information.
+    if USE_EVENT_STATS_POOLING:
+        stats_embeddings = layers.Dense(
+            EVENT_STATS_PROJECTION_DIM,
+            activation="relu",
+            name="event_stats_projection",
+        )(event_embeddings)
+        stats_features = MaskedEventStatisticsLayer(
+            name="masked_event_statistics",
+        )([stats_embeddings, event_mask])
+        fused_features = layers.Concatenate(name="lstm_stats_fusion")([
+            lstm_features,
+            stats_features,
+        ])
+    else:
+        fused_features = lstm_features
+
+    x = layers.Dense(
+        512,
+        activation="relu",
+        kernel_regularizer=regularizers.l2(5e-4),
+        name="fusion_dense_512",
+    )(fused_features)
+    x = layers.Dropout(0.30, name="fusion_dropout")(x)
+
+    # Original lightweight decoder is intentionally preserved.
+    x = layers.Dense(
+        10 * 10 * 10 * 8,
+        activation="relu",
+        kernel_regularizer=regularizers.l2(5e-4),
+        name="decoder_dense",
+    )(x)
+    x = layers.Dropout(0.30, name="decoder_dropout")(x)
+    x = layers.Reshape((10, 10, 10, 8), name="decoder_reshape")(x)
+
+    x = layers.Conv3D(16, kernel_size=3, padding="same", activation="relu", name="decoder_conv3d_16")(x)
+    x = layers.BatchNormalization(name="decoder_bn_16")(x)
+
+    x = layers.UpSampling3D(size=(5, 5, 5), name="decoder_upsample_5x")(x)
+    x = layers.Conv3D(8, kernel_size=3, padding="same", activation="relu", name="decoder_conv3d_8a")(x)
+    x = layers.BatchNormalization(name="decoder_bn_8a")(x)
+    x = layers.Conv3D(8, kernel_size=3, padding="same", activation="relu", name="decoder_conv3d_8b")(x)
+    x = layers.BatchNormalization(name="decoder_bn_8b")(x)
+
+    logits = layers.Conv3D(1, kernel_size=1, padding="same", activation=None, name="logits")(x)
+    logits_scaled = TemperatureScalingLayer(temperature=temperature, name="temp_scale")(logits)
+    volume = SpatialSoftmax3DLayer(bins=50, name="volume_out")(logits_scaled)
+    volume = TVRegularization3DLayer(tv_lambda=tv_lambda, name="tv_regularization")(volume)
+
+    model = models.Model(inputs, volume)
+
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=lr, clipnorm=1.0),
+        loss=LightweightCDFExtentLoss(
+            jsd_weight=jsd_weight,
+            ssim_weight=ssim_weight,
+            cdf_weight=cdf_weight,
+            extent_weight=extent_weight,
+            ssim_max_val=ssim_max_val,
+        ),
+        metrics=[
+            spatial_kld_3d,
+            mean_projection_ssim_metric,
+            mean_marginal_cdf_error_metric,
+            mean_spatial_extent_error_mm_metric,
+        ],
+    )
+    return model
+
+
+# =========================================================
+# ARTIFACT SAVE/LOAD
+# =========================================================
+def save_artifacts(
+    scaler,
+    train_spheres,
+    val_spheres,
+    test_spheres,
+    feature_cols,
+    sequence_pad_length,
+    coord_ranges=None,
+):
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    joblib.dump(scaler, TRAIN_SCALER_PATH)
+
+    train_sphere_json = [sphere_record_to_json(x) for x in train_spheres]
+    val_sphere_json = [sphere_record_to_json(x) for x in val_spheres]
+    test_sphere_json = [sphere_record_to_json(x) for x in test_spheres]
+
+    with open(TRAIN_SPLIT_PATH, "w") as f:
+        json.dump(
+            {
+                "seed": SEED,
+                "data_entity": "sphere",
+                "grouping_column": "sphere_id",
+                "train_spheres": train_sphere_json,
+                "val_spheres": val_sphere_json,
+                "test_spheres": test_sphere_json,
+                "train_sources": [[r["sphere_center_x"], r["sphere_center_y"], r["sphere_center_z"]] for r in train_sphere_json],
+                "val_sources": [[r["sphere_center_x"], r["sphere_center_y"], r["sphere_center_z"]] for r in val_sphere_json],
+                "test_sources": [[r["sphere_center_x"], r["sphere_center_y"], r["sphere_center_z"]] for r in test_sphere_json],
+            },
+            f,
+            indent=2,
+        )
+
+    with open(TRAIN_META_PATH, "w") as f:
+        json.dump(
+            {
+                "trained_events_per_source": int(sequence_pad_length),
+                "variable_event_input": False,
+                "feature_cols": list(feature_cols),
+                "grid_bins": 50,
+                "target_sigma": float(TARGET_SPHERE_SIGMA),
+                "gaussian_blur_used": bool(TARGET_SPHERE_SIGMA > 0.0),
+                "target_sphere_sigma": float(TARGET_SPHERE_SIGMA),
+                "training_loss": "JSD + projection_SSIM + marginal_CDF + spatial_extent",
+                "event_encoder_fusion": "BiLSTM + masked mean/std/max learned-event statistics",
+                "use_event_stats_pooling": bool(USE_EVENT_STATS_POOLING),
+                "event_stats_projection_dim": int(EVENT_STATS_PROJECTION_DIM),
+                "jsd_loss_weight": float(JSD_LOSS_WEIGHT),
+                "projection_ssim_loss_weight": float(PROJECTION_SSIM_LOSS_WEIGHT),
+                "marginal_cdf_loss_weight": float(MARGINAL_CDF_LOSS_WEIGHT),
+                "spatial_extent_loss_weight": float(EXTENT_LOSS_WEIGHT),
+                "shape_loss_is_sphere_specific": False,
+                "diameter_auxiliary_prediction": False,
+                "target_dim": 3,
+                "prediction_target": "physical_sphere_3d",
+                "target_representation": "diameter_aware_physical_sphere_mask",
+                "target_columns": ["sphere_center_x", "sphere_center_y", "sphere_center_z", "sphere_diameter"],
+                "centre_reference_columns": [
+                    "sphere_center_x",
+                    "sphere_center_y",
+                    "sphere_center_z",
+                ],
+                "predicted_centre_method": "probability_weighted_center_of_mass",
+                "grouping_column": "sphere_id",
+                "sphere_diameter_column": "sphere_diameter",
+                "sphere_diameter_is_model_output": False,
+                "event_count_policy": EVENT_COUNT_POLICY,
+                "min_events_per_source": int(MIN_EVENTS_PER_SOURCE),
+                "max_events_per_source": int(MAX_EVENTS_PER_SOURCE),
+                "sequence_pad_length": int(sequence_pad_length),
+                "events_per_source_to_use": EVENTS_PER_SOURCE_TO_USE,
+                "fixed_events_per_source": FIXED_EVENTS_PER_SOURCE,
+                "pad_value": float(PAD_VALUE),
+                "seed": int(SEED),
+                "split_sampling_seeds": {
+                    "train": int(SEED + 101),
+                    "validation": int(SEED + 202),
+                    "internal_test": int(SEED + 303),
+                    "external_test": int(SEED + 404),
+                },
+                "coord_ranges": {
+                    "x": [coord_ranges["x"][0], coord_ranges["x"][1]],
+                    "y": [coord_ranges["y"][0], coord_ranges["y"][1]],
+                    "z": [coord_ranges["z"][0], coord_ranges["z"][1]],
+                },
+            },
+            f,
+            indent=2,
+        )
+
+    print("Saved training artifacts:")
+    print(" ", TRAIN_MODEL_PATH)
+    print(" ", TRAIN_SCALER_PATH)
+    print(" ", TRAIN_SPLIT_PATH)
+    print(" ", TRAIN_META_PATH)
+
+
+def load_artifacts_for_inference():
+    patch_keras_lambda_event_mask_output_shape()
+
+    folder, model_path, scaler_path, split_path, meta_path = get_inference_paths()
+
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Missing model: {model_path}")
+    if not os.path.exists(scaler_path):
+        raise FileNotFoundError(f"Missing scaler: {scaler_path}")
+    if not os.path.exists(meta_path):
+        raise FileNotFoundError(f"Missing meta file: {meta_path}")
+
+    if TEST_SOURCE_MODE == "split" and not os.path.exists(split_path):
+        raise FileNotFoundError(
+            f"Missing split file: {split_path}\n"
+            "Either add split_sources.json to your Kaggle Dataset or set TEST_SOURCE_MODE = 'all_csv'."
+        )
+
+    custom_objects = {
+        "spatial_kld_3d": spatial_kld_3d,
+        "mean_projection_ssim_metric": mean_projection_ssim_metric,
+        "spatial_jsd_3d": spatial_jsd_3d,
+        "projection_ssim_loss": projection_ssim_loss,
+        "make_jsd_projection_ssim_loss": make_jsd_projection_ssim_loss,
+        "marginal_cdf_shape_loss_3d": marginal_cdf_shape_loss_3d,
+        "spatial_extent_loss_3d": spatial_extent_loss_3d,
+        "mean_marginal_cdf_error_metric": mean_marginal_cdf_error_metric,
+        "mean_spatial_extent_error_mm_metric": mean_spatial_extent_error_mm_metric,
+        "LightweightCDFExtentLoss": LightweightCDFExtentLoss,
+        "MaskedEventStatisticsLayer": MaskedEventStatisticsLayer,
+        "TemperatureScalingLayer": TemperatureScalingLayer,
+        "SpatialSoftmax3DLayer": SpatialSoftmax3DLayer,
+        "TVRegularization3DLayer": TVRegularization3DLayer,
+    }
+
+    print("Loading model:", model_path)
+    model = tf.keras.models.load_model(
+        model_path,
+        custom_objects=custom_objects,
+        compile=False,
+        safe_mode=False,
+    )
+
+    model = patch_loaded_model_lambda_globals(model)
+    scaler = joblib.load(scaler_path)
+
+    split = None
+    if os.path.exists(split_path):
+        with open(split_path, "r") as f:
+            split = json.load(f)
+
+    with open(meta_path, "r") as f:
+        meta = json.load(f)
+
+    feature_cols = meta["feature_cols"]
+    coord_ranges = get_coord_ranges_from_meta(meta)
+
+    if split is not None and "test_spheres" in split:
+        test_spheres = split["test_spheres"]
+    elif split is not None and "test_sources" in split:
+        # Backward compatibility for older point-source split files.
+        # These contain only XYZ coordinates. build_test_from_csv() will match
+        # them to the unique sphere centre in the new CSV when possible.
+        test_spheres = [tuple(x) for x in split["test_sources"]]
+    else:
+        test_spheres = None
+
+    print("Loaded inference artifacts from:", folder)
+    print("Loaded coordinate ranges:", coord_ranges)
+    print("Loaded feature columns:", feature_cols)
+    return model, scaler, test_spheres, feature_cols, meta, coord_ranges, folder
+
+
+# =========================================================
+# DATA DIAGNOSTIC
+# =========================================================
+def print_sphere_coordinate_summary(df, label="dataset"):
+    cols = ["sphere_center_x", "sphere_center_y", "sphere_center_z"]
+    print(f"\nSphere-centre coordinate summary for {label}:")
+    print(df[cols].agg(["min", "max", "nunique"]))
+    print("Expected coordinate ranges:", COORD_RANGES)
+
+    if "sphere_diameter" in df.columns:
+        diameters = np.sort(df["sphere_diameter"].astype(float).unique())
+        print("Sphere diameters present:", diameters.tolist())
+
+    if all(c in df.columns for c in ["source_x", "source_y", "source_z"]):
+        source_cols = ["source_x", "source_y", "source_z"]
+        print("\nEvent-specific emission-point summary:")
+        print(df[source_cols].agg(["min", "max", "nunique"]))
+
+
+def validate_required_columns(df, feature_cols=None):
+    base_cols = [
+        "sphere_id",
+        "sphere_center_x",
+        "sphere_center_y",
+        "sphere_center_z",
+        "sphere_diameter",
+        "source_x",
+        "source_y",
+        "source_z",
+        "e_energy",
+    ]
+    if feature_cols is not None:
+        base_cols += list(feature_cols)
+
+    required = sorted(set(base_cols))
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(
+            "CSV is missing required spherical-source columns: "
+            f"{missing}\n"
+            "Expected the combined simusphere CSV containing sphere_id, "
+            "sphere_center_x/y/z, sphere_diameter, detector coordinates, "
+            "theta, and e_energy."
+        )
+
+
+def prepare_and_validate_sphere_dataframe(df, feature_cols=None, label="dataset"):
+    """
+    Validate the combined spherical-source CSV without changing model inputs.
+
+    The network still receives exactly the original eight detector-derived
+    features. sphere_id groups events. sphere_center_x/y/z plus sphere_diameter
+    define the complete physical 3D target sphere; sphere_diameter is not fed
+    directly to the network as an input feature.
+    """
+    df = df.copy()
+    validate_required_columns(df, feature_cols=feature_cols)
+
+    numeric_cols = [
+        "sphere_id",
+        "sphere_center_x",
+        "sphere_center_y",
+        "sphere_center_z",
+        "sphere_diameter",
+        "e_energy",
+    ]
+    if feature_cols is not None:
+        numeric_cols += list(feature_cols)
+
+    optional_numeric = [
+        "event_id",
+        "source_x",
+        "source_y",
+        "source_z",
+        "theta",
+    ]
+    numeric_cols += [c for c in optional_numeric if c in df.columns]
+
+    for col in sorted(set(numeric_cols)):
+        df[col] = pd.to_numeric(df[col], errors="raise")
+
+    if df[numeric_cols].isna().any().any():
+        bad = df[numeric_cols].columns[df[numeric_cols].isna().any()].tolist()
+        raise ValueError(f"{label} contains NaN values in required numeric columns: {bad}")
+
+    sphere_id_values = df["sphere_id"].to_numpy(dtype=np.float64)
+    if not np.all(np.isclose(sphere_id_values, np.round(sphere_id_values))):
+        raise ValueError("sphere_id must contain integer-valued identifiers.")
+    df["sphere_id"] = np.round(sphere_id_values).astype(np.int64)
+
+    if (df["sphere_diameter"] <= 0).any():
+        raise ValueError("sphere_diameter must be greater than zero for every row.")
+
+    # Accept only the requested 5, 10, 15 and 20 mm diameters and normalize
+    # floating-point values to those exact configured values.
+    df["sphere_diameter"] = df["sphere_diameter"].map(
+        canonicalize_expected_diameter
+    )
+    observed_diameters = sorted(
+        df["sphere_diameter"].astype(float).unique().tolist()
+    )
+    missing_diameters = [
+        float(d)
+        for d in EXPECTED_SPHERE_DIAMETERS_MM
+        if not any(
+            np.isclose(d, observed, rtol=0.0, atol=DIAMETER_MATCH_ATOL)
+            for observed in observed_diameters
+        )
+    ]
+    if missing_diameters and REQUIRE_ALL_EXPECTED_DIAMETERS_IN_CSV:
+        raise ValueError(
+            f"{label} does not contain all configured diameters. "
+            f"Missing: {missing_diameters}; observed: {observed_diameters}."
+        )
+    if not REQUIRE_ALL_EXPECTED_DIAMETERS_IN_CSV:
+        print(
+            f"{label}: using observed sphere diameter(s) only: "
+            f"{observed_diameters}. A single-diameter CSV is valid."
+        )
+
+    # Every sphere ID must correspond to exactly one centre and one diameter.
+    per_sphere_unique = df.groupby("sphere_id", sort=False).agg(
+        center_x_count=("sphere_center_x", "nunique"),
+        center_y_count=("sphere_center_y", "nunique"),
+        center_z_count=("sphere_center_z", "nunique"),
+        diameter_count=("sphere_diameter", "nunique"),
+    )
+
+    invalid = per_sphere_unique[
+        (per_sphere_unique["center_x_count"] != 1)
+        | (per_sphere_unique["center_y_count"] != 1)
+        | (per_sphere_unique["center_z_count"] != 1)
+        | (per_sphere_unique["diameter_count"] != 1)
+    ]
+    if not invalid.empty:
+        raise ValueError(
+            "At least one sphere_id is linked to multiple sphere centres or "
+            f"diameters. Example invalid sphere IDs: {invalid.index[:10].tolist()}"
+        )
+
+    sphere_table = (
+        df[
+            [
+                "sphere_id",
+                "sphere_center_x",
+                "sphere_center_y",
+                "sphere_center_z",
+                "sphere_diameter",
+            ]
+        ]
+        .drop_duplicates(subset=["sphere_id"])
+        .sort_values("sphere_id", kind="mergesort")
+    )
+
+    duplicate_centers = sphere_table.duplicated(
+        subset=["sphere_center_x", "sphere_center_y", "sphere_center_z"],
+        keep=False,
+    )
+    if duplicate_centers.any():
+        examples = sphere_table.loc[
+            duplicate_centers,
+            ["sphere_id", "sphere_center_x", "sphere_center_y", "sphere_center_z"],
+        ].head(10)
+        raise ValueError(
+            "The CSV contains different sphere_id values with repeated sphere "
+            f"centres. Example rows:\n{examples.to_string(index=False)}"
+        )
+
+    # The target centre must fit inside the configured output coordinate ranges.
+    for axis, col in [
+        ("x", "sphere_center_x"),
+        ("y", "sphere_center_y"),
+        ("z", "sphere_center_z"),
+    ]:
+        lo, hi = COORD_RANGES[axis]
+        outside = (sphere_table[col] < lo) | (sphere_table[col] > hi)
+        if outside.any():
+            vals = sphere_table.loc[outside, col].head(10).tolist()
+            raise ValueError(
+                f"Sphere-centre values in {col} lie outside COORD_RANGES[{axis!r}] "
+                f"= ({lo}, {hi}). Example values: {vals}"
+            )
+
+    # Verify the optional event source points against their sphere radius.
+    if all(c in df.columns for c in ["source_x", "source_y", "source_z"]):
+        dx = df["source_x"].to_numpy(dtype=np.float64) - df["sphere_center_x"].to_numpy(dtype=np.float64)
+        dy = df["source_y"].to_numpy(dtype=np.float64) - df["sphere_center_y"].to_numpy(dtype=np.float64)
+        dz = df["source_z"].to_numpy(dtype=np.float64) - df["sphere_center_z"].to_numpy(dtype=np.float64)
+        distances = np.sqrt(dx * dx + dy * dy + dz * dz)
+        radii = df["sphere_diameter"].to_numpy(dtype=np.float64) / 2.0
+        outside = distances > (radii + 1e-5)
+        if np.any(outside):
+            bad_indices = np.flatnonzero(outside)[:10].tolist()
+            raise ValueError(
+                "Some event-specific source_x/y/z points lie outside their "
+                f"assigned spheres. Example row indices: {bad_indices}"
+            )
+
+    if "event_id" in df.columns:
+        duplicated_events = df.duplicated(subset=["sphere_id", "event_id"], keep=False)
+        if duplicated_events.any():
+            examples = df.loc[
+                duplicated_events,
+                ["sphere_id", "event_id"],
+            ].head(10)
+            raise ValueError(
+                "Duplicate event_id values were found inside the same sphere. "
+                f"Example rows:\n{examples.to_string(index=False)}"
+            )
+
+    print_sphere_coordinate_summary(df, label=label)
+    print("Unique spheres:", sphere_table.shape[0])
+    return df
+
+
+# =========================================================
+# DATA PIPELINE TRAIN
+# =========================================================
+def process_data_for_training(df, coord_ranges=None):
+    if coord_ranges is None:
+        coord_ranges = COORD_RANGES
+    coord_ranges = normalize_coord_ranges(coord_ranges)
+
+    feature_cols = [
+        "scat_x", "scat_y", "scat_z",
+        "e_energy",
+        "absorb_x", "absorb_y", "absorb_z",
+        "energy_abs",
+    ]
+    source_cols = ["source_x", "source_y", "source_z"]
+
+    df = df.copy()
+    validate_required_columns(df)
+    df["energy_abs"] = 1 - pd.to_numeric(df["e_energy"], errors="raise")
+    df = prepare_and_validate_sphere_dataframe(
+        df,
+        feature_cols=feature_cols,
+        label="training CSV",
+    )
+
+    raw_inputs = []
+    raw_source_points = []
+    raw_centres = []
+    all_spheres = []
+    observed_counts = []
+
+    for sphere_id, g in df.groupby("sphere_id", sort=True):
+        first = g.iloc[0]
+        cx = float(first["sphere_center_x"])
+        cy = float(first["sphere_center_y"])
+        cz = float(first["sphere_center_z"])
+        diameter = float(first["sphere_diameter"])
+
+        X = np.nan_to_num(g[feature_cols].to_numpy()).astype(np.float32)
+        source_points = g[source_cols].to_numpy(dtype=np.float32)
+
+        observed_counts.append(int(X.shape[0]))
+        raw_inputs.append(X)
+        raw_source_points.append(source_points)
+        raw_centres.append([cx, cy, cz])
+        all_spheres.append((int(sphere_id), cx, cy, cz, diameter))
+
+    unique_counts = sorted(set(observed_counts))
+    print(f"Observed event counts per sphere: {unique_counts}")
+
+    if EVENT_COUNT_POLICY != "uniform_random_range":
+        raise ValueError(
+            "This file is configured for "
+            "EVENT_COUNT_POLICY='uniform_random_range'."
+        )
+
+    min_events, max_events = validate_random_event_range()
+
+    eligible = [
+        (X, points, centre, sphere)
+        for X, points, centre, sphere in zip(
+            raw_inputs,
+            raw_source_points,
+            raw_centres,
+            all_spheres,
+        )
+        if int(X.shape[0]) >= min_events
+    ]
+    dropped_before_split = [
+        (normalize_sphere_record(sphere)[0], int(X.shape[0]))
+        for X, sphere in zip(raw_inputs, all_spheres)
+        if int(X.shape[0]) < min_events
+    ]
+
+    if dropped_before_split:
+        print(
+            f"Dropped {len(dropped_before_split)} spheres before splitting "
+            f"because they had fewer than {min_events} events."
+        )
+        print("Example dropped sphere IDs:", dropped_before_split[:5])
+
+    if len(eligible) < 4:
+        raise ValueError(
+            f"Only {len(eligible)} spheres contain at least {min_events} events. "
+            "Need at least 4 spheres for train/validation/test splitting."
+        )
+
+    raw_inputs = [item[0] for item in eligible]
+    raw_source_points = [item[1] for item in eligible]
+    raw_centres = np.asarray([item[2] for item in eligible], dtype=np.float32)
+    all_spheres = [item[3] for item in eligible]
+
+    # Preserve the representation of 5/10/15/20 mm spheres in every split.
+    # This does not provide diameter to the model; it only prevents a random
+    # split from accidentally making one diameter under-represented in train.
+    all_diameters_for_split = np.asarray(
+        [normalize_sphere_record(s)[4] for s in all_spheres],
+        dtype=np.float32,
+    )
+    first_stratify = (
+        all_diameters_for_split
+        if len(np.unique(all_diameters_for_split)) > 1
+        else None
+    )
+
+    (
+        train_x_raw,
+        temp_x_raw,
+        train_points_raw,
+        temp_points_raw,
+        train_centres_raw,
+        temp_centres_raw,
+        train_spheres_raw,
+        temp_spheres_raw,
+    ) = train_test_split(
+        raw_inputs,
+        raw_source_points,
+        raw_centres,
+        all_spheres,
+        test_size=0.3,
+        shuffle=True,
+        random_state=SEED,
+        stratify=first_stratify,
+    )
+
+    temp_diameters_for_split = np.asarray(
+        [normalize_sphere_record(s)[4] for s in temp_spheres_raw],
+        dtype=np.float32,
+    )
+    second_stratify = (
+        temp_diameters_for_split
+        if len(np.unique(temp_diameters_for_split)) > 1
+        else None
+    )
+
+    (
+        val_x_raw,
+        test_x_raw,
+        val_points_raw,
+        test_points_raw,
+        val_centres_raw,
+        test_centres_raw,
+        val_spheres_raw,
+        test_spheres_raw,
+    ) = train_test_split(
+        temp_x_raw,
+        temp_points_raw,
+        temp_centres_raw,
+        temp_spheres_raw,
+        test_size=0.5,
+        shuffle=True,
+        random_state=SEED,
+        stratify=second_stratify,
+    )
+
+    (
+        train_x_selected,
+        train_source_points,
+        train_coords,
+        train_spheres,
+        train_manifest,
+    ) = sample_variable_split(
+        train_x_raw,
+        train_points_raw,
+        train_centres_raw,
+        train_spheres_raw,
+        split_name="train",
+        rng=np.random.default_rng(SEED + 101),
+        min_events=min_events,
+        max_events=max_events,
+    )
+    (
+        val_x_selected,
+        val_source_points,
+        val_coords,
+        val_spheres,
+        val_manifest,
+    ) = sample_variable_split(
+        val_x_raw,
+        val_points_raw,
+        val_centres_raw,
+        val_spheres_raw,
+        split_name="validation",
+        rng=np.random.default_rng(SEED + 202),
+        min_events=min_events,
+        max_events=max_events,
+    )
+    (
+        test_x_selected,
+        test_source_points,
+        test_coords,
+        test_spheres,
+        test_manifest,
+    ) = sample_variable_split(
+        test_x_raw,
+        test_points_raw,
+        test_centres_raw,
+        test_spheres_raw,
+        split_name="internal_test",
+        rng=np.random.default_rng(SEED + 303),
+        min_events=min_events,
+        max_events=max_events,
+    )
+
+    if not train_x_selected or not val_x_selected or not test_x_selected:
+        raise ValueError(
+            "At least one split became empty after event selection."
+        )
+
+    summarize_diameter_counts(
+        train_spheres,
+        "train",
+        warn_threshold=MIN_TRAIN_SOURCES_PER_DIAMETER_WARNING,
+    )
+    summarize_diameter_counts(val_spheres, "validation")
+    summarize_diameter_counts(test_spheres, "internal_test")
+
+    train_real_2d = np.concatenate(train_x_selected, axis=0)
+    scaler = StandardScaler().fit(train_real_2d)
+    sequence_pad_length = max_events
+
+    train_x = np.stack([
+        transform_and_pad_sequence(X, scaler, sequence_pad_length, PAD_VALUE)
+        for X in train_x_selected
+    ]).astype(np.float32)
+    val_x = np.stack([
+        transform_and_pad_sequence(X, scaler, sequence_pad_length, PAD_VALUE)
+        for X in val_x_selected
+    ]).astype(np.float32)
+    test_x = np.stack([
+        transform_and_pad_sequence(X, scaler, sequence_pad_length, PAD_VALUE)
+        for X in test_x_selected
+    ]).astype(np.float32)
+
+    train_x = train_x.reshape(train_x.shape[0], train_x.shape[1], 1, train_x.shape[2])
+    val_x = val_x.reshape(val_x.shape[0], val_x.shape[1], 1, val_x.shape[2])
+    test_x = test_x.reshape(test_x.shape[0], test_x.shape[1], 1, test_x.shape[2])
+
+    # Diameter-aware complete physical sphere target. Event count affects only
+    # how much detector evidence the model receives; it does not create holes
+    # in the known physical source target.
+    train_y = batch_make_physical_sphere_volumes_5d(
+        train_spheres,
+        bins=50,
+        sigma=TARGET_SPHERE_SIGMA,
+        coord_ranges=coord_ranges,
+    )
+    val_y = batch_make_physical_sphere_volumes_5d(
+        val_spheres,
+        bins=50,
+        sigma=TARGET_SPHERE_SIGMA,
+        coord_ranges=coord_ranges,
+    )
+    test_y = batch_make_physical_sphere_volumes_5d(
+        test_spheres,
+        bins=50,
+        sigma=TARGET_SPHERE_SIGMA,
+        coord_ranges=coord_ranges,
+    )
+
+    manifest_df = pd.DataFrame(train_manifest + val_manifest + test_manifest)
+    manifest_path = os.path.join(
+        output_folder,
+        "event_selection_manifest_train_validation_test.csv",
+    )
+    manifest_df.to_csv(manifest_path, index=False)
+    print("Saved event-selection manifest:", manifest_path)
+
+    split_info = (
+        f"Experiment case: {case_label}\n"
+        f"Coordinate ranges: {coord_ranges}\n"
+        "Prediction target: complete physical 3D sphere volume\n"
+        "Target columns: sphere_center_x/y/z + sphere_diameter\n"
+        f"Target sphere sigma: {TARGET_SPHERE_SIGMA:g}\n"
+        "Training loss: JSD + projection SSIM + marginal CDF + spatial extent\n"
+        "Event encoder: BiLSTM + masked mean/std/max learned-event statistics\n"
+        f"Event-statistics projection dimension: {EVENT_STATS_PROJECTION_DIM}\n"
+        f"Loss weights: JSD={JSD_LOSS_WEIGHT:g}, SSIM={PROJECTION_SSIM_LOSS_WEIGHT:g}, "
+        f"marginal_CDF={MARGINAL_CDF_LOSS_WEIGHT:g}, extent={EXTENT_LOSS_WEIGHT:g}\n"
+        "Auxiliary diameter prediction: disabled\n"
+        "Split strategy: diameter-stratified when multiple diameters are present\n"
+        "Projection type: summed probability projections\n"
+        "Predicted centre method: probability-weighted centre of mass\n"
+        f"Grouping column: sphere_id\n"
+        f"Original observed event counts: {unique_counts}\n"
+        f"Event count policy: {EVENT_COUNT_POLICY}\n"
+        f"Configured event range: {min_events} to {max_events} inclusive\n"
+        f"Sequence pad length: {sequence_pad_length}\n"
+        f"Spheres below {min_events} events dropped before split: {len(dropped_before_split)}\n"
+        f"Eligible spheres used after filtering: {len(all_spheres)}\n"
+        f"Train sphere sets: {len(train_spheres)}\n"
+        f"Validation sphere sets: {len(val_spheres)}\n"
+        f"Internal test sphere sets: {len(test_spheres)}\n"
+        f"Training artifacts folder: {TRAIN_ARTIFACTS_FOLDER}\n"
+        "Detector rows and physical source points are selected with identical indices.\n"
+        f"Configured event range is {min_events} to {max_events}; target geometry is independent of event count.\n"
+    )
+    print(split_info)
+    with open(os.path.join(output_folder, "dataset_split_info.txt"), "w") as f:
+        f.write(split_info)
+
+    plot_target_density(
+        np.concatenate(train_source_points, axis=0),
+        "train",
+        coord_ranges=coord_ranges,
+    )
+    plot_target_density(
+        np.concatenate(val_source_points, axis=0),
+        "val",
+        coord_ranges=coord_ranges,
+    )
+    plot_target_density(
+        np.concatenate(test_source_points, axis=0),
+        "test",
+        coord_ranges=coord_ranges,
+    )
+
+    print(
+        "Shapes -> X:",
+        train_x.shape,
+        val_x.shape,
+        test_x.shape,
+        "Y:",
+        train_y.shape,
+        val_y.shape,
+        test_y.shape,
+    )
+
+    return (
+        train_x,
+        train_y,
+        val_x,
+        val_y,
+        train_spheres,
+        val_spheres,
+        test_spheres,
+        train_coords,
+        val_coords,
+        test_coords,
+        scaler,
+        feature_cols,
+        sequence_pad_length,
+    )
+
+
+# =========================================================
+# BUILD TEST SET FROM CSV
+# =========================================================
+def get_all_spheres_from_csv(df_test):
+    sphere_table = (
+        df_test[
+            [
+                "sphere_id",
+                "sphere_center_x",
+                "sphere_center_y",
+                "sphere_center_z",
+                "sphere_diameter",
+            ]
+        ]
+        .drop_duplicates(subset=["sphere_id"])
+        .sort_values("sphere_id", kind="mergesort")
+    )
+
+    return [
+        (
+            int(row.sphere_id),
+            float(row.sphere_center_x),
+            float(row.sphere_center_y),
+            float(row.sphere_center_z),
+            float(row.sphere_diameter),
+        )
+        for row in sphere_table.itertuples(index=False)
+    ]
+
+
+def build_test_from_csv(
+    df_test,
+    test_spheres,
+    scaler,
+    feature_cols,
+    min_events_per_source=None,
+    max_events_per_source=None,
+    sequence_pad_length=None,
+    manifest_output_dir=None,
+):
+    df_test = df_test.copy()
+    validate_required_columns(df_test)
+
+    if "energy_abs" in feature_cols and "energy_abs" not in df_test.columns:
+        df_test["energy_abs"] = 1 - pd.to_numeric(
+            df_test["e_energy"],
+            errors="raise",
+        )
+
+    df_test = prepare_and_validate_sphere_dataframe(
+        df_test,
+        feature_cols=feature_cols,
+        label="test CSV",
+    )
+
+    min_events, max_events = validate_random_event_range(
+        min_events=min_events_per_source,
+        max_events=max_events_per_source,
+    )
+
+    if sequence_pad_length is None:
+        sequence_pad_length = max_events
+    sequence_pad_length = int(sequence_pad_length)
+    if sequence_pad_length < max_events:
+        raise ValueError(
+            "sequence_pad_length cannot be smaller than max_events_per_source"
+        )
+
+    all_csv_spheres = get_all_spheres_from_csv(df_test)
+    if TEST_SOURCE_MODE == "all_csv" or test_spheres is None:
+        test_spheres = all_csv_spheres
+        print(
+            f"TEST_SOURCE_MODE='all_csv': using all {len(test_spheres)} "
+            "unique spheres from CSV."
+        )
+    else:
+        print(
+            f"TEST_SOURCE_MODE='split': using {len(test_spheres)} test "
+            "spheres from split_sources.json."
+        )
+
+    grouped = {int(k): g for k, g in df_test.groupby("sphere_id", sort=False)}
+    center_to_sphere = {}
+    for record in all_csv_spheres:
+        sphere_id, cx, cy, cz, diameter = normalize_sphere_record(record)
+        center_to_sphere[(cx, cy, cz)] = (sphere_id, cx, cy, cz, diameter)
+
+    raw_inputs = []
+    raw_source_points = []
+    true_coords_raw = []
+    requested_spheres_found = []
+    missing = []
+    observed_counts = []
+    source_cols = ["source_x", "source_y", "source_z"]
+
+    for requested in test_spheres:
+        sphere_id, req_cx, req_cy, req_cz, _ = normalize_sphere_record(requested)
+        actual_record = None
+
+        if sphere_id is not None and sphere_id in grouped:
+            g = grouped[sphere_id]
+            first = g.iloc[0]
+            actual_record = (
+                int(sphere_id),
+                float(first["sphere_center_x"]),
+                float(first["sphere_center_y"]),
+                float(first["sphere_center_z"]),
+                float(first["sphere_diameter"]),
+            )
+        else:
+            key = (float(req_cx), float(req_cy), float(req_cz))
+            actual_record = center_to_sphere.get(key)
+            if actual_record is not None:
+                sphere_id = actual_record[0]
+                g = grouped[sphere_id]
+
+        if actual_record is None:
+            missing.append({
+                "sphere_id": sphere_id,
+                "sphere_center_x": req_cx,
+                "sphere_center_y": req_cy,
+                "sphere_center_z": req_cz,
+            })
+            continue
+
+        sphere_id, cx, cy, cz, diameter = actual_record
+        X = np.nan_to_num(g[feature_cols].to_numpy()).astype(np.float32)
+        source_points = g[source_cols].to_numpy(dtype=np.float32)
+
+        observed_counts.append(int(X.shape[0]))
+        raw_inputs.append(X)
+        raw_source_points.append(source_points)
+        true_coords_raw.append([cx, cy, cz])
+        requested_spheres_found.append(actual_record)
+
+    if missing:
+        print(
+            f"Warning: {len(missing)} requested test spheres were missing "
+            "in the CSV and will be skipped."
+        )
+        print("Example missing spheres:", missing[:5])
+
+    if not observed_counts:
+        raise ValueError("No requested test spheres were found in the test CSV.")
+
+    print(
+        "Observed test event counts per sphere before filtering:",
+        sorted(set(observed_counts)),
+    )
+
+    (
+        selected_inputs,
+        selected_source_points,
+        true_coords,
+        actual_test_spheres,
+        manifest_rows,
+    ) = sample_variable_split(
+        raw_inputs,
+        raw_source_points,
+        np.asarray(true_coords_raw, dtype=np.float32),
+        requested_spheres_found,
+        split_name="external_test",
+        rng=np.random.default_rng(SEED + 404),
+        min_events=min_events,
+        max_events=max_events,
+    )
+
+    if not selected_inputs:
+        raise ValueError(
+            f"No test sphere contains at least {min_events} events."
+        )
+
+    test_x = np.stack([
+        transform_and_pad_sequence(
+            X,
+            scaler,
+            sequence_pad_length,
+            pad_value=PAD_VALUE,
+        )
+        for X in selected_inputs
+    ]).astype(np.float32)
+
+    test_x = test_x.reshape(
+        test_x.shape[0],
+        test_x.shape[1],
+        1,
+        test_x.shape[2],
+    )
+
+    manifest_df = pd.DataFrame(manifest_rows)
+    if manifest_output_dir is None:
+        manifest_output_dir = output_folder
+    os.makedirs(manifest_output_dir, exist_ok=True)
+    manifest_path = os.path.join(
+        manifest_output_dir,
+        "event_selection_manifest_external_test.csv",
+    )
+    manifest_df.to_csv(manifest_path, index=False)
+    print("Saved external-test event-selection manifest:", manifest_path)
+
+    return (
+        test_x,
+        true_coords,
+        selected_source_points,
+        actual_test_spheres,
+        manifest_df,
+        sequence_pad_length,
+    )
+
+
+# =========================================================
+# TRAIN
+# =========================================================
+def train_only(df):
+    coord_ranges = normalize_coord_ranges(COORD_RANGES)
+
+    (
+        train_x, train_y, val_x, val_y,
+        train_sources, val_sources, test_sources,
+        train_coords, val_coords, test_coords,
+        scaler, feature_cols, sequence_pad_length,
+    ) = process_data_for_training(df, coord_ranges=coord_ranges)
+
+    save_artifacts(
+        scaler, train_sources, val_sources, test_sources,
+        feature_cols, sequence_pad_length,
+        coord_ranges=coord_ranges,
+    )
+
+    model = create_volume_model(
+        input_shape=(None, 1, train_x.shape[-1]),
+        lr=3e-4,
+        temperature=1.0,
+        tv_lambda=0.0,
+        jsd_weight=JSD_LOSS_WEIGHT,
+        ssim_weight=PROJECTION_SSIM_LOSS_WEIGHT,
+        cdf_weight=MARGINAL_CDF_LOSS_WEIGHT,
+        extent_weight=EXTENT_LOSS_WEIGHT,
+        ssim_max_val=1.0,
+    )
+    model.summary(print_fn=lambda x: print(x))
+
+    early_stopping = callbacks.EarlyStopping(
+        monitor="val_loss",
+        patience=40,
+        min_delta=1e-3,
+        restore_best_weights=True,
+    )
+    ckpt_best = callbacks.ModelCheckpoint(
+        TRAIN_MODEL_PATH,
+        monitor="val_loss",
+        save_best_only=True,
+    )
+    reduce_lr = callbacks.ReduceLROnPlateau(
+        monitor="val_loss",
+        factor=0.5,
+        patience=10,
+        min_lr=1e-6,
+        verbose=1,
+    )
+    tb = callbacks.TensorBoard(log_dir=os.path.join(output_folder, "tb"))
+
+    history = model.fit(
+        train_x,
+        train_y,
+        epochs=TRAIN_EPOCHS,
+        batch_size=TRAIN_BATCH_SIZE,
+        validation_data=(val_x, val_y),
+        callbacks=[early_stopping, ckpt_best, reduce_lr, tb],
+        verbose=2,
+    )
+
+    plot_training_history(history)
+    hist_py = {k: [float(x) for x in v] for k, v in history.history.items()}
+    with open(os.path.join(output_folder, "training_history.json"), "w") as f:
+        json.dump(hist_py, f, indent=2)
+
+    print("Training complete. No predictions generated in train mode.")
+    print("Best model saved to:", TRAIN_MODEL_PATH)
+
+
+# =========================================================
+# OUTPUT PACKAGING
+# =========================================================
+def zip_folder(folder, zip_path):
+    """Create and verify a ZIP directly at the requested Kaggle path."""
+    folder = os.path.abspath(folder)
+    zip_path = os.path.abspath(zip_path)
+
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(f"Folder to ZIP does not exist: {folder}")
+
+    os.makedirs(os.path.dirname(zip_path), exist_ok=True)
+    if os.path.exists(zip_path):
+        os.remove(zip_path)
+
+    file_count = 0
+    with zipfile.ZipFile(
+        zip_path,
+        "w",
+        compression=zipfile.ZIP_DEFLATED,
+        compresslevel=6,
+    ) as zf:
+        for root, _, files in os.walk(folder):
+            for file in files:
+                full_path = os.path.join(root, file)
+                if os.path.abspath(full_path) == zip_path:
+                    continue
+                arcname = os.path.relpath(full_path, folder)
+                zf.write(full_path, arcname)
+                file_count += 1
+
+    try:
+        os.sync()
+    except AttributeError:
+        pass
+
+    if not os.path.isfile(zip_path):
+        raise RuntimeError(f"ZIP was not created: {zip_path}")
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        bad_file = zf.testzip()
+        zipped_count = len(zf.namelist())
+
+    if bad_file is not None:
+        raise RuntimeError(f"ZIP integrity check failed at: {bad_file}")
+
+    size_mb = os.path.getsize(zip_path) / (1024 ** 2)
+    print("\nZIP created and verified")
+    print("  Path:", zip_path)
+    print("  Source files added:", file_count)
+    print("  Files inside ZIP:", zipped_count)
+    print(f"  ZIP size: {size_mb:.2f} MB")
+    print("  Integrity: OK")
+    return zip_path
+
+
+def display_first_saved_result():
+    if not DISPLAY_FIRST_RESULT_IN_NOTEBOOK or not IPYTHON_DISPLAY_OK:
+        return
+
+    candidates = [
+        os.path.join(
+            output_folder,
+            DIAMETER_PERFORMANCE_SUMMARY_FOLDER_NAME,
+            "localization_performance_by_sphere_diameter.png",
+        )
+    ]
+    candidates.extend(sorted(glob.glob(os.path.join(
+        output_folder,
+        GAUSSIAN_RESULTS_FOLDER_NAME,
+        "diameter_*",
+        "heatmaps",
+        "volume_pred_*.png",
+    ))))
+    candidates.extend(sorted(glob.glob(os.path.join(
+        output_folder,
+        NO_GAUSSIAN_RESULTS_FOLDER_NAME,
+        "diameter_*",
+        "heatmaps",
+        "volume_pred_*.png",
+    ))))
+    candidates.append(os.path.join(
+        output_folder,
+        SHARED_NUMERICAL_RESULTS_FOLDER_NAME,
+        "pred_vs_true_xyz_test.png",
+    ))
+
+    for path in candidates:
+        if os.path.exists(path):
+            print("Displaying:", path)
+            display(IPImage(filename=path))
+            return
+
+
+# =========================================================
+# TEST MODE
+# =========================================================
+def test_mode_full_outputs(test_csv_path):
+    (
+        model,
+        scaler,
+        test_spheres,
+        feature_cols,
+        meta,
+        coord_ranges,
+        artifact_folder,
+    ) = load_artifacts_for_inference()
+
+    if int(meta.get("target_dim", 3)) != 3:
+        raise ValueError("The loaded artifacts are not 3-D artifacts.")
+
+    if meta.get("prediction_target") != "physical_sphere_3d":
+        raise ValueError(
+            "The loaded model was not trained with the diameter-aware physical "
+            "3D sphere target. Change MODE to 'train' and retrain this modified "
+            "file before testing."
+        )
+    artifact_target_sigma = float(meta.get("target_sphere_sigma", 0.0))
+    if not np.isclose(
+        artifact_target_sigma,
+        float(TARGET_SPHERE_SIGMA),
+        rtol=0.0,
+        atol=1e-12,
+    ):
+        print(
+            "Note: current TARGET_SPHERE_SIGMA differs from the loaded model. "
+            f"TEST mode will use the artifact value {artifact_target_sigma:g} "
+            "to reconstruct the matching ground truth."
+        )
+
+    shared_results_dir = os.path.join(
+        output_folder,
+        SHARED_NUMERICAL_RESULTS_FOLDER_NAME,
+    )
+    os.makedirs(shared_results_dir, exist_ok=True)
+
+    print("\nRunning TEST MODE evaluation")
+    print("Using test CSV:", test_csv_path)
+    print("Loading pretrained artifacts from:", artifact_folder)
+    print("Saving test outputs to:", output_folder)
+    print("Shared numerical results:", shared_results_dir)
+    print("Coordinate ranges:", coord_ranges)
+    print("Target: complete diameter-aware physical 3D sphere")
+    print(f"Target sphere sigma: {artifact_target_sigma:g}")
+    print(
+        "All prediction comparisons now use the RAW model prediction with no "
+        "extra Gaussian filtering. gaussian_blur/ uses the artifact-consistent "
+        "Gaussian GT; without_gaussian_blur/ uses a hard GT only for display."
+    )
+
+    df_test = pd.read_csv(test_csv_path)
+    test_min_events = int(meta.get("min_events_per_source", MIN_EVENTS_PER_SOURCE))
+    test_max_events = int(meta.get("max_events_per_source", MAX_EVENTS_PER_SOURCE))
+    test_sequence_pad_length = int(meta.get("sequence_pad_length", test_max_events))
+
+    (
+        test_x,
+        true_coords,
+        true_source_points,
+        actual_test_spheres,
+        test_event_manifest,
+        test_sequence_pad_length,
+    ) = build_test_from_csv(
+        df_test,
+        test_spheres,
+        scaler,
+        feature_cols,
+        min_events_per_source=test_min_events,
+        max_events_per_source=test_max_events,
+        sequence_pad_length=test_sequence_pad_length,
+        manifest_output_dir=shared_results_dir,
+    )
+
+    print("Test tensor shape:", test_x.shape)
+    pred_maps = model.predict(test_x, verbose=1).astype(np.float32)
+    pred_volumes = np.squeeze(pred_maps, axis=-1)
+
+    # Build the same diameter-aware physical sphere targets used in training.
+    # Use the sigma stored with the trained artifact so TEST is self-consistent.
+    gt_sphere_records = [
+        (
+            int(test_event_manifest.iloc[i]["sphere_id"]),
+            float(true_coords[i, 0]),
+            float(true_coords[i, 1]),
+            float(true_coords[i, 2]),
+            float(test_event_manifest.iloc[i]["sphere_diameter"]),
+        )
+        for i in range(len(true_coords))
+    ]
+    gt_volumes = np.squeeze(
+        batch_make_physical_sphere_volumes_5d(
+            gt_sphere_records,
+            bins=50,
+            sigma=artifact_target_sigma,
+            coord_ranges=coord_ranges,
+        ),
+        axis=-1,
+    )
+
+    pred_coords = []
+    pred_debug_rows = []
+
+    for i, pred_volume in enumerate(pred_volumes):
+        px, py, pz = probability_center_of_mass(
+            pred_volume,
+            bins=50,
+            coord_ranges=coord_ranges,
+        )
+        pred_coords.append([px, py, pz])
+
+        argmax_iz, argmax_iy, argmax_ix = np.unravel_index(
+            np.argmax(pred_volume),
+            pred_volume.shape,
+        )
+        argmax_x, argmax_y, argmax_z = idx_to_coord(
+            argmax_ix,
+            argmax_iy,
+            argmax_iz,
+            bins=50,
+            coord_ranges=coord_ranges,
+        )
+
+        pred_debug_rows.append({
+            "sample_index": int(i),
+            "sphere_id": int(test_event_manifest.iloc[i]["sphere_id"]),
+            "sphere_diameter": float(test_event_manifest.iloc[i]["sphere_diameter"]),
+            "true_x": float(true_coords[i, 0]),
+            "true_y": float(true_coords[i, 1]),
+            "true_z": float(true_coords[i, 2]),
+            "pred_x": float(px),
+            "pred_y": float(py),
+            "pred_z": float(pz),
+            "predicted_centre_method": "probability_weighted_center_of_mass",
+            "argmax_x": float(argmax_x),
+            "argmax_y": float(argmax_y),
+            "argmax_z": float(argmax_z),
+            "argmax_ix": int(argmax_ix),
+            "argmax_iy": int(argmax_iy),
+            "argmax_iz": int(argmax_iz),
+            "argmax_probability": float(pred_volume[argmax_iz, argmax_iy, argmax_ix]),
+            "pred_x_grid_0_50": coord_to_grid_0_50_axis(px, "x", coord_ranges=coord_ranges),
+            "pred_y_grid_0_50": coord_to_grid_0_50_axis(py, "y", coord_ranges=coord_ranges),
+            "pred_z_grid_0_50": coord_to_grid_0_50_axis(pz, "z", coord_ranges=coord_ranges),
+            "true_z_grid_0_50": coord_to_grid_0_50_axis(true_coords[i, 2], "z", coord_ranges=coord_ranges),
+            "selected_events": int(test_event_manifest.iloc[i]["selected_events"]),
+            "available_events": int(test_event_manifest.iloc[i]["available_events"]),
+            "occupied_gt_voxels": int(np.count_nonzero(gt_volumes[i] > 0.0)),
+        })
+
+    pred_coords = np.asarray(pred_coords, dtype=np.float32)
+    pred_debug_df = pd.DataFrame(pred_debug_rows)
+
+    diffs = pred_coords - true_coords
+    euclid = np.linalg.norm(diffs, axis=1)
+    abs_dx = np.abs(diffs[:, 0])
+    abs_dy = np.abs(diffs[:, 1])
+    abs_dz = np.abs(diffs[:, 2])
+
+    pred_debug_df["dx"] = diffs[:, 0]
+    pred_debug_df["dy"] = diffs[:, 1]
+    pred_debug_df["dz"] = diffs[:, 2]
+    pred_debug_df["abs_dx"] = abs_dx
+    pred_debug_df["abs_dy"] = abs_dy
+    pred_debug_df["abs_dz"] = abs_dz
+    pred_debug_df["euclidean_distance"] = euclid
+
+    ssim_values = None
+    if SKIMAGE_OK:
+        ssim_values_list = []
+        for i in range(len(gt_volumes)):
+            gt_crop, pred_crop = crop_around_gt_support(
+                gt_volumes[i],
+                pred_volumes[i],
+                margin=3,
+            )
+            vmin = float(min(gt_crop.min(), pred_crop.min()))
+            vmax = float(max(gt_crop.max(), pred_crop.max()))
+            data_range = vmax - vmin
+            if data_range <= 0:
+                data_range = 1.0
+            try:
+                ssim_values_list.append(
+                    float(ssim(gt_crop, pred_crop, data_range=data_range))
+                )
+            except Exception as exc:
+                print(f"Warning: SSIM failed on sample {i}: {exc}")
+                ssim_values_list.append(np.nan)
+
+        ssim_values = np.asarray(ssim_values_list, dtype=np.float32)
+        pred_debug_df["sample_3d_ssim"] = ssim_values
+
+    pred_debug_path = os.path.join(
+        shared_results_dir,
+        "predictions_debug_physical_and_grid.csv",
+    )
+    pred_debug_df.to_csv(pred_debug_path, index=False)
+    print("Saved prediction debug CSV:", pred_debug_path)
+
+    if SAVE_ALL_PREDICTIONS_NPZ:
+        npz_path = os.path.join(shared_results_dir, "pred_volumes_all.npz")
+        np.savez_compressed(
+            npz_path,
+            pred_volumes=pred_volumes.astype(np.float32),
+            gt_physical_sphere_volumes=gt_volumes.astype(np.float32),
+            true_source_points=np.asarray(true_source_points, dtype=np.float32),
+            pred_coords=pred_coords.astype(np.float32),
+            true_coords=true_coords.astype(np.float32),
+            sphere_ids=test_event_manifest["sphere_id"].to_numpy(dtype=np.int64),
+            sphere_diameters=test_event_manifest["sphere_diameter"].to_numpy(dtype=np.float32),
+            selected_event_counts=test_event_manifest["selected_events"].to_numpy(dtype=np.int32),
+            coord_ranges=json.dumps(coord_ranges),
+            target_sphere_sigma=np.float32(artifact_target_sigma),
+        )
+        print("Saved prediction and physical-sphere GT volumes NPZ:", npz_path)
+
+    bins = 30
+    clip = None
+    x_stats = plot_hist_with_moments(
+        abs_dx,
+        "Histogram of Absolute Differences for X",
+        "|dx|",
+        os.path.join(shared_results_dir, "x_difference_histogram_absolute.png"),
+        bins=bins,
+        clip_percentiles=clip,
+    )
+    y_stats = plot_hist_with_moments(
+        abs_dy,
+        "Histogram of Absolute Differences for Y",
+        "|dy|",
+        os.path.join(shared_results_dir, "y_difference_histogram_absolute.png"),
+        bins=bins,
+        clip_percentiles=clip,
+    )
+    z_stats = plot_hist_with_moments(
+        abs_dz,
+        "Histogram of Absolute Differences for Z",
+        "|dz|",
+        os.path.join(shared_results_dir, "z_difference_histogram_absolute.png"),
+        bins=bins,
+        clip_percentiles=clip,
+    )
+    e_stats = plot_hist_with_moments(
+        euclid,
+        "Euclidean Distance: True Sphere Centre vs Predicted Distribution COM",
+        "Euclidean Distance",
+        os.path.join(shared_results_dir, "euclidean_distance_histogram.png"),
+        bins=bins,
+        clip_percentiles=clip,
+    )
+
+    plot_pred_vs_true(
+        true_coords,
+        pred_coords,
+        tag="test",
+        coord_ranges=coord_ranges,
+        output_dir=shared_results_dir,
+    )
+
+    grouped_outputs = save_diameter_grouped_results(
+        true_coords,
+        true_source_points,
+        pred_volumes,
+        test_event_manifest,
+        pred_debug_df,
+        coord_ranges=coord_ranges,
+        target_sigma=artifact_target_sigma,
+    )
+
+    avg_error = float(np.mean(euclid))
+    p90 = float(np.percentile(euclid, 90))
+    rmse = float(np.sqrt(np.mean(euclid ** 2)))
+
+    print("\nCentre-distance metrics using predicted distribution COM")
+    print("Average Euclidean Distance:", avg_error)
+    print("90th Percentile Distance:", p90)
+    print("RMSE:", rmse)
+    print("Mean |dx|:", float(np.mean(abs_dx)))
+    print("Mean |dy|:", float(np.mean(abs_dy)))
+    print("Mean |dz|:", float(np.mean(abs_dz)))
+    if ssim_values is not None and np.isfinite(ssim_values).any():
+        print("Overall 3D SSIM:", float(np.nanmean(ssim_values)))
+
+    summary_path = os.path.join(
+        shared_results_dir,
+        "evaluation_summary_test_mode.txt",
+    )
+    with open(summary_path, "w") as f:
+        f.write("=== Evaluation Summary MODE = test, 3D, Kaggle ===\n\n")
+        f.write(f"Test CSV: {test_csv_path}\n")
+        f.write(f"Pretrained artifacts loaded from: {artifact_folder}\n")
+        f.write(f"Test outputs saved to: {output_folder}\n")
+        f.write(f"Shared numerical results: {shared_results_dir}\n")
+        f.write(f"Coordinate ranges: {coord_ranges}\n")
+        f.write(f"TEST_SOURCE_MODE: {TEST_SOURCE_MODE}\n")
+        f.write(f"Number of test spheres: {len(true_coords)}\n")
+        f.write(f"Observed sphere diameters in this test set: {sorted(test_event_manifest['sphere_diameter'].astype(float).unique().tolist())} mm\n")
+        f.write("Target representation: complete diameter-aware physical 3D sphere\n")
+        f.write(f"Target sphere sigma: {artifact_target_sigma:g}\n")
+        f.write("Projection visualization: summed 3D target/prediction probability, nearest interpolation\n")
+        f.write("Predicted centre method: probability-weighted centre of mass\n")
+        f.write(f"Testing event range: {test_min_events} to {test_max_events} inclusive\n")
+        f.write(f"Testing sequence pad length: {test_sequence_pad_length}\n")
+        f.write(f"Testing selected-event minimum: {int(test_event_manifest['selected_events'].min())}\n")
+        f.write(f"Testing selected-event maximum: {int(test_event_manifest['selected_events'].max())}\n")
+        f.write(f"Testing selected-event mean: {float(test_event_manifest['selected_events'].mean()):.6f}\n\n")
+
+        f.write("Result folder organization\n")
+        f.write("--------------------------\n")
+        f.write(f"Shared numerical results: {shared_results_dir}\n")
+        f.write(f"Gaussian heatmap diameter tree: {os.path.join(output_folder, GAUSSIAN_RESULTS_FOLDER_NAME)}\n")
+        f.write(f"Without-Gaussian heatmap diameter tree: {os.path.join(output_folder, NO_GAUSSIAN_RESULTS_FOLDER_NAME)}\n")
+        f.write("Both branches display the same raw model predictions; no extra prediction Gaussian is applied.\n")
+        f.write("Numerical metrics use the artifact-consistent Gaussian GT and raw prediction.\n")
+        f.write(f"Diameter performance summary: {os.path.join(output_folder, DIAMETER_PERFORMANCE_SUMMARY_FOLDER_NAME)}\n")
+        f.write(f"Maximum heatmaps per diameter: {MAX_PROJECTION_PNG_SAMPLES_PER_DIAMETER}\n")
+        f.write(f"Maximum 3-D views per diameter: {MAX_3D_SCATTER_PNG_SAMPLES_PER_DIAMETER}\n\n")
+
+        f.write("Histogram Moments\n")
+        f.write("-----------------\n")
+        f.write(f"|dx| mean: {x_stats['mean']:.6f}\n")
+        f.write(f"|dx| variance: {x_stats['var']:.6f}\n")
+        f.write(f"|dx| std: {x_stats['std']:.6f}\n\n")
+        f.write(f"|dy| mean: {y_stats['mean']:.6f}\n")
+        f.write(f"|dy| variance: {y_stats['var']:.6f}\n")
+        f.write(f"|dy| std: {y_stats['std']:.6f}\n\n")
+        f.write(f"|dz| mean: {z_stats['mean']:.6f}\n")
+        f.write(f"|dz| variance: {z_stats['var']:.6f}\n")
+        f.write(f"|dz| std: {z_stats['std']:.6f}\n\n")
+        f.write(f"Euclidean mean: {e_stats['mean']:.6f}\n")
+        f.write(f"Euclidean variance: {e_stats['var']:.6f}\n")
+        f.write(f"Euclidean std: {e_stats['std']:.6f}\n\n")
+
+        f.write("Centre Distance Metrics\n")
+        f.write("-----------------------\n")
+        f.write(f"Mean Euclidean Distance: {avg_error:.6f}\n")
+        f.write(f"90th Percentile Distance: {p90:.6f}\n")
+        f.write(f"RMSE Distance: {rmse:.6f}\n")
+        f.write(f"Mean |dx|: {float(np.mean(abs_dx)):.6f}\n")
+        f.write(f"Mean |dy|: {float(np.mean(abs_dy)):.6f}\n")
+        f.write(f"Mean |dz|: {float(np.mean(abs_dz)):.6f}\n")
+        if ssim_values is not None and np.isfinite(ssim_values).any():
+            f.write(f"Overall 3D SSIM: {float(np.nanmean(ssim_values)):.6f} ({100.0 * float(np.nanmean(ssim_values)):.2f}%)\n")
+
+    print("Saved evaluation summary:", summary_path)
+    display_first_saved_result()
+
+
+# =========================================================
+# MAIN
+# =========================================================
+if __name__ == "__main__":
+    print_kaggle_input_tree(root=KAGGLE_INPUT_ROOT, max_depth=3, max_files_per_dir=8)
+
+    if MODE == "train":
+        resolved_train_csv = resolve_csv_path(TRAIN_CSV_PATH, "train")
+        print("Training CSV:", resolved_train_csv)
+        df_train = pd.read_csv(resolved_train_csv)
+        train_only(df_train)
+
+        if ZIP_RESULTS_AT_END:
+            zip_folder(TRAIN_ARTIFACTS_FOLDER, os.path.join(KAGGLE_WORKING_ROOT, f"{run_label}_pretrained_model.zip"))
+
+    elif MODE == "test":
+        resolved_test_csv = resolve_csv_path(TEST_CSV_PATH, "test")
+        print("Test CSV:", resolved_test_csv)
+        test_mode_full_outputs(resolved_test_csv)
+
+        if ZIP_RESULTS_AT_END:
+            zip_folder(TEST_RESULTS_FOLDER, os.path.join(KAGGLE_WORKING_ROOT, f"{run_label}_test_results.zip"))
+
+    else:
+        raise ValueError("MODE must be 'train' or 'test'")
